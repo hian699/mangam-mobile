@@ -42,6 +42,136 @@ pub struct Gateway {
     agent: ureq::Agent,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CatalogSort {
+    #[default]
+    Updated,
+    Latest,
+    Views,
+    Rating,
+    Az,
+    Za,
+}
+
+impl CatalogSort {
+    pub const ALL: [Self; 6] = [
+        Self::Updated,
+        Self::Latest,
+        Self::Views,
+        Self::Rating,
+        Self::Az,
+        Self::Za,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Updated => "Mới cập nhật",
+            Self::Latest => "Mới đăng",
+            Self::Views => "Xem nhiều nhất",
+            Self::Rating => "Đánh giá cao",
+            Self::Az => "Tên A–Z",
+            Self::Za => "Tên Z–A",
+        }
+    }
+
+    fn param(self) -> &'static str {
+        match self {
+            Self::Updated => "updated",
+            Self::Latest => "latest",
+            Self::Views => "views",
+            Self::Rating => "rating",
+            Self::Az => "az",
+            Self::Za => "za",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CatalogQuery {
+    pub keyword: String,
+    pub sort: CatalogSort,
+    pub tags: Vec<String>,
+    pub status: Option<&'static str>,
+    pub year: Option<i32>,
+}
+
+impl CatalogQuery {
+    fn params(&self, offset: usize) -> Vec<(&'static str, String)> {
+        let mut params = vec![
+            ("sort", self.sort.param().into()),
+            ("order", "desc".into()),
+            ("limit", LIMIT.to_string()),
+            ("offset", offset.to_string()),
+        ];
+        if !self.keyword.is_empty() {
+            params.push(("q", self.keyword.clone()));
+        }
+        if let Some(status) = self.status {
+            params.push(("status", status.into()));
+        }
+        if let Some(year) = self.year {
+            params.push(("year", year.to_string()));
+        }
+        if !self.tags.is_empty() {
+            params.push(("tag", self.tags.join(",")));
+        }
+        params
+    }
+}
+
+#[derive(Clone, Deserialize)]
+pub struct CatalogTag {
+    pub name: String,
+    pub slug: String,
+    #[serde(rename = "_count")]
+    count: Option<TagCount>,
+}
+
+#[derive(Clone, Deserialize)]
+struct TagCount {
+    manga_tags: usize,
+}
+
+impl CatalogTag {
+    pub fn count(&self) -> usize {
+        self.count.as_ref().map_or(0, |count| count.manga_tags)
+    }
+}
+
+#[derive(Clone, Deserialize)]
+pub struct PublicGroup {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub avatar_url: Option<String>,
+    pub is_recruiting: bool,
+    pub member_count: usize,
+    pub manga_count: Option<usize>,
+}
+
+#[derive(Deserialize)]
+pub struct PublicMember {
+    pub user_id: String,
+    pub display_name: Option<String>,
+    pub role: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GroupDirectory {
+    items: Vec<PublicGroup>,
+    total: usize,
+    page_size: usize,
+}
+
+impl GroupDirectory {
+    fn next(&self, index: usize) -> Option<usize> {
+        (!self.items.is_empty()
+            && index.saturating_add(1).saturating_mul(self.page_size) < self.total)
+            .then(|| index + 1)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct Manga {
     pub id: String,
@@ -335,19 +465,55 @@ impl Gateway {
         decode(status, json)
     }
 
-    pub fn catalog(&self, query: &str, offset: usize) -> Result<(Vec<Manga>, Option<usize>)> {
-        let offset_text = offset.to_string();
-        let limit = LIMIT.to_string();
-        let mut params = vec![
-            ("sort", "updated"),
-            ("order", "desc"),
-            ("limit", &limit[..]),
-            ("offset", &offset_text[..]),
-        ];
-        if !query.is_empty() {
-            params.push(("q", query));
-        }
+    pub fn catalog(
+        &self,
+        filters: &CatalogQuery,
+        offset: usize,
+    ) -> Result<(Vec<Manga>, Option<usize>)> {
+        let params = filters.params(offset);
+        let params: Vec<_> = params
+            .iter()
+            .map(|(key, value)| (*key, value.as_str()))
+            .collect();
         let result: Listing<Manga> = self.get(&["v1", "manga"], &params)?;
+        let next = result.next(offset);
+        Ok((result.data, next))
+    }
+
+    pub fn tags(&self, query: &str) -> Result<Vec<CatalogTag>> {
+        self.get::<Data<Vec<CatalogTag>>>(&["v1", "tags"], &[("limit", "200"), ("q", query)])
+            .map(|page| page.data)
+    }
+
+    pub fn groups(&self, index: usize) -> Result<(Vec<PublicGroup>, Option<usize>)> {
+        let page = index.saturating_add(1).to_string();
+        let directory = self
+            .get::<Data<GroupDirectory>>(&["v1", "groups", "directory"], &[("page", &page)])?
+            .data;
+        let next = directory.next(index);
+        Ok((directory.items, next))
+    }
+
+    pub fn group(&self, id: &str) -> Result<PublicGroup> {
+        self.get::<Data<PublicGroup>>(&["v1", "groups", id], &[])
+            .map(|response| response.data)
+    }
+
+    pub fn group_members(&self, id: &str) -> Result<Vec<PublicMember>> {
+        self.get::<Data<Vec<PublicMember>>>(&["v1", "groups", id, "public-members"], &[])
+            .map(|response| response.data)
+    }
+
+    pub fn group_manga(&self, id: &str, offset: usize) -> Result<(Vec<Manga>, Option<usize>)> {
+        let result: Listing<Manga> = self.get(
+            &["v1", "groups", id, "manga"],
+            &[
+                ("limit", &LIMIT.to_string()),
+                ("offset", &offset.to_string()),
+                ("sort", "newest"),
+                ("view", "public"),
+            ],
+        )?;
         let next = result.next(offset);
         Ok((result.data, next))
     }

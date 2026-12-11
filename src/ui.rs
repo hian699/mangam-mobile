@@ -1,6 +1,11 @@
+mod discovery;
+mod groups;
 mod home;
 
-use self::home::Home;
+use self::{
+    discovery::{Discovery, Tags},
+    home::Home,
+};
 use crate::{
     api::{Chapter, DEFAULT_GATEWAY, Failure, Gateway, Manga, PageInfo, PageKind},
     art::{self, Art},
@@ -13,10 +18,7 @@ use parallax::{
     icons::icon,
     platform::behaviour::device_behaviour,
     prelude::*,
-    widgets::{
-        AppBar, Heading, Root, Scaffold, Text,
-        text_field::{TextField, TextFieldEvent},
-    },
+    widgets::{AppBar, Heading, Root, Scaffold, Text},
 };
 use std::collections::{HashMap, VecDeque};
 
@@ -125,17 +127,25 @@ impl Reading {
     }
 }
 
+#[derive(Clone)]
+enum BrowseSource {
+    Latest,
+    Tag(String),
+    Group(String),
+}
+
 enum Screen {
     Home,
     Browse {
         title: String,
-        topic: Option<String>,
+        source: BrowseSource,
         list: List<Manga>,
     },
-    Search {
-        submitted: String,
-        list: List<Manga>,
-    },
+    Groups(List<crate::api::PublicGroup>),
+    GroupProfile(groups::Profile),
+    GroupMembers(groups::Members),
+    Discovery(Box<Discovery>),
+    Tags(Tags),
     Detail(Box<Detail>),
     Reading(Reading),
 }
@@ -149,8 +159,6 @@ struct Entry {
 struct Reader {
     stack: Vec<Entry>,
     id: u64,
-    search: Entity<TextField>,
-    search_job: Option<Task<()>>,
     gateway: Result<Gateway, Failure>,
     mark: Option<Art>,
     covers: HashMap<String, Cover>,
@@ -159,22 +167,10 @@ struct Reader {
     home: Home,
     menu_open: bool,
     _appearance: Option<Subscription>,
-    _search_events: Subscription,
 }
 
 impl Reader {
     fn new(appearance: Option<Subscription>, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| {
-            TextField::new("keyword", cx)
-                .label("Tên truyện")
-                .placeholder("Nhập tên truyện")
-        });
-        let events = cx.subscribe(&search, |this, field, event: &TextFieldEvent, cx| {
-            if matches!(event, TextFieldEvent::Submit) {
-                let value = field.read(cx).text().to_owned();
-                this.submit(&value, cx);
-            }
-        });
         let mut view = Self {
             stack: vec![Entry {
                 id: 0,
@@ -182,8 +178,6 @@ impl Reader {
                 screen: Screen::Home,
             }],
             id: 0,
-            search,
-            search_job: None,
             gateway: Gateway::new(ORIGIN),
             mark: art::decode(include_bytes!("../assets/mark.avif"), true).ok(),
             covers: HashMap::new(),
@@ -192,7 +186,6 @@ impl Reader {
             home: Home::default(),
             menu_open: false,
             _appearance: appearance,
-            _search_events: events,
         };
         view.load_home(cx);
         view.load_comments(cx);
@@ -214,9 +207,6 @@ impl Reader {
     }
     fn back(&mut self, cx: &mut Context<Self>) {
         if self.stack.len() > 1 {
-            if matches!(self.top().screen, Screen::Search { .. }) {
-                self.search_job = None;
-            }
             self.stack.pop();
             cx.notify();
         }
@@ -228,49 +218,16 @@ impl Reader {
             .map(|entry| &mut entry.screen)
     }
 
-    fn submit(&mut self, query: &str, cx: &mut Context<Self>) {
-        let name = query.trim().chars().take(120).collect::<String>();
-        let Some(entry) = self.stack.last_mut() else {
-            return;
-        };
-        if let Screen::Search { submitted, list } = &mut entry.screen {
-            self.search_job = None;
-            self.id += 1;
-            entry.id = self.id;
-            entry.scroll = ScrollHandle::new();
-            *submitted = name;
-            *list = List {
-                rows: Vec::new(),
-                next: None,
-                busy: false,
-                error: None,
-            };
-            if !submitted.is_empty() {
-                self.load_catalog(0, cx);
-            }
-            cx.notify();
-        }
-    }
-
-    fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.menu_open = false;
-        self.search
-            .update(cx, |field, cx| field.set_text("", window, cx));
-        self.push(
-            Screen::Search {
-                submitted: String::new(),
-                list: List::default(),
-            },
-            cx,
-        );
-    }
-
     fn open_browse(&mut self, title: String, topic: Option<String>, cx: &mut Context<Self>) {
-        self.menu_open = false;
+        let source = topic.map_or(BrowseSource::Latest, BrowseSource::Tag);
+        self.open_catalog(title, source, cx);
+    }
+
+    fn open_catalog(&mut self, title: String, source: BrowseSource, cx: &mut Context<Self>) {
         self.push(
             Screen::Browse {
                 title,
-                topic,
+                source,
                 list: List::default(),
             },
             cx,
@@ -283,9 +240,14 @@ impl Reader {
         let Some(screen) = self.find(id) else {
             return;
         };
-        let (query, topic, list) = match screen {
-            Screen::Browse { topic, list, .. } => (String::new(), topic.clone(), list),
-            Screen::Search { submitted, list } => (submitted.clone(), None, list),
+        let (filters, source, list, revision) = match screen {
+            Screen::Browse { source, list, .. } => (Default::default(), source.clone(), list, 0),
+            Screen::Discovery(view) => (
+                view.applied.clone(),
+                BrowseSource::Latest,
+                &mut view.list,
+                view.revision,
+            ),
             _ => return,
         };
         if list.busy {
@@ -296,16 +258,18 @@ impl Reader {
         let gateway = self.gateway.clone();
         let task = cx.background_spawn(async move {
             let gateway = gateway?;
-            match topic {
-                Some(slug) => gateway.tag_catalog(&slug, offset),
-                None => gateway.catalog(&query, offset),
+            match source {
+                BrowseSource::Tag(slug) => gateway.tag_catalog(&slug, offset),
+                BrowseSource::Group(id) => gateway.group_manga(&id, offset),
+                BrowseSource::Latest => gateway.catalog(&filters, offset),
             }
         });
-        let job = cx.spawn(async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 let list = match this.find(id) {
-                    Some(Screen::Browse { list, .. } | Screen::Search { list, .. }) => list,
+                    Some(Screen::Browse { list, .. }) => list,
+                    Some(Screen::Discovery(view)) if view.revision == revision => &mut view.list,
                     _ => return,
                 };
                 list.busy = false;
@@ -319,12 +283,8 @@ impl Reader {
                 }
                 cx.notify();
             });
-        });
-        if matches!(self.top().screen, Screen::Search { .. }) {
-            self.search_job = Some(job);
-        } else {
-            job.detach();
-        }
+        })
+        .detach();
         cx.notify();
     }
 
@@ -984,41 +944,25 @@ impl Render for Reader {
                     .child(self.catalog_view(list, false, width, cx))
                     .into_any_element()
             }
-            Screen::Search { submitted, list } => {
-                bar = bar.title("Tìm truyện");
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .child(Heading::h1("Tìm truyện"))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(self.search.clone())
-                            .child(
-                                Button::new("submit")
-                                    .label("Tìm kiếm")
-                                    .variant(ButtonVariant::Primary)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let value = this.search.read(cx).text().to_owned();
-                                        this.submit(&value, cx);
-                                    })),
-                            ),
-                    )
-                    .child(if submitted.is_empty() {
-                        Text::muted("Nhập tên truyện hoặc một phần tên truyện.").into_any_element()
-                    } else {
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_3()
-                            .child(Heading::h2(format!("Kết quả: {submitted}")))
-                            .child(self.catalog_view(list, true, width, cx))
-                            .into_any_element()
-                    })
-                    .into_any_element()
+            Screen::Discovery(view) => {
+                bar = bar.title(view.destination.title());
+                self.discovery_view(view, width, cx).into_any_element()
+            }
+            Screen::Tags(view) => {
+                bar = bar.title("Thể loại");
+                self.tags_view(view, width, cx).into_any_element()
+            }
+            Screen::Groups(list) => {
+                bar = bar.title("Nhóm dịch");
+                self.groups_view(list, width, cx).into_any_element()
+            }
+            Screen::GroupProfile(view) => {
+                bar = bar.title("Nhóm dịch");
+                self.group_profile_view(view, cx).into_any_element()
+            }
+            Screen::GroupMembers(view) => {
+                bar = bar.title("Thành viên");
+                self.group_members_view(view, cx).into_any_element()
             }
             Screen::Detail(detail) => {
                 bar = bar.title("Thông tin truyện");
