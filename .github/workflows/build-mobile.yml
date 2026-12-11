@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       sign_ios:
-        description: Export an ad hoc IPA (requires the ios-signing environment)
+        description: Export a signed ad hoc IPA (requires secrets in ios-signing); leave off for an unsigned app
         type: boolean
         default: false
 
@@ -39,10 +39,11 @@ jobs:
           distribution: temurin
           java-version: '21'
       - name: Install Android SDK and NDK
-        run: |
-          sdkmanager --install "platform-tools" "platforms;android-35" \
-            "build-tools;$BUILD_TOOLS_VERSION" "ndk;$NDK_VERSION"
-          printf 'ANDROID_NDK_HOME=%s\n' "$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        with:
+          packages: platform-tools platforms;android-35 build-tools;${{ env.BUILD_TOOLS_VERSION }} ndk;${{ env.NDK_VERSION }}
+      - name: Select the NDK for Parallax
+        run: printf 'ANDROID_NDK_HOME=%s\n' "$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
       - name: Install Rust and Parallax
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal --target aarch64-linux-android,x86_64-linux-android
@@ -73,6 +74,21 @@ jobs:
     # Restrict ios-signing to trusted branches in the environment's deployment rules.
     environment: ${{ inputs.sign_ios && 'ios-signing' || 'ios-build' }}
     steps:
+      - name: Check iOS signing configuration
+        if: ${{ inputs.sign_ios }}
+        env:
+          IOS_CERTIFICATE_P12_BASE64: ${{ secrets.IOS_CERTIFICATE_P12_BASE64 }}
+          IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+          IOS_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_PROVISIONING_PROFILE_BASE64 }}
+        run: |
+          missing=0
+          for name in IOS_CERTIFICATE_P12_BASE64 IOS_CERTIFICATE_PASSWORD IOS_PROVISIONING_PROFILE_BASE64; do
+            if [[ -z "${!name:-}" ]]; then
+              printf '::error::Missing %s. Add it to the ios-signing environment, or run with sign_ios off.\n' "$name"
+              missing=1
+            fi
+          done
+          exit "$missing"
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false

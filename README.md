@@ -24,7 +24,7 @@ A Vietnamese-first guest manga reader. Android and iOS render the same Rust/GPUI
 
 Once this repo and its [workflow](.github/workflows/build-mobile.yml) are on GitHub's default branch:
 
-1. Open **Actions → Build mobile packages → Run workflow**. No secrets are needed for the default run.
+1. Open **Actions → Build mobile packages → Run workflow** and leave **`sign_ios`** unchecked. This builds both platforms without signing secrets.
 2. Download `hien-truyen-android-debug` from the run's **Artifacts**. The APK is debug-signed and supports ARM64 and x86_64. The default iOS artifact, `hien-truyen-ios-unsigned-app`, is an unsigned device build and cannot be installed as-is.
 
 To get an installable iOS IPA for registered test devices:
