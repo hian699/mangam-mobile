@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 2,
+  "title": "Design System: Hiên Truyện Mobile",
+  "extensions": {
+    "colorMeta": {
+      "royal-plum": { "role": "primary", "displayName": "Royal plum" },
+      "amethyst": { "role": "primary", "displayName": "Night amethyst" },
+      "pearl-ground": { "role": "neutral", "displayName": "Pearl ground" },
+      "obsidian-ground": { "role": "neutral", "displayName": "Obsidian plum" }
+    },
+    "breakpoints": [
+      { "name": "three-column content width", "value": "540px" },
+      { "name": "four-column content width", "value": "720px" },
+      { "name": "five-column content width", "value": "960px" }
+    ]
+  },
+  "components": [],
+  "narrative": {
+    "northStar": "Sơn Mài Khảm Trai",
+    "overview": "Pearl by day, obsidian-plum by night. Hiên Truyện keeps its original mark and a single warm inlay line below the discovery bar. Manga artwork provides the color and detail; the surrounding interface stays quiet.",
+    "keyCharacteristics": [
+      "OS-driven light and dark themes.",
+      "Cover-first browsing with title and chapter count outside the image.",
+      "Reader images keep their aspect ratio and are not cropped."
+    ],
+    "dos": ["Do use the same semantic colors in both appearances.", "Do keep real covers and chapter art visually primary."],
+    "donts": ["Don't use the inlay as a warning, selection, or focus indicator."]
+  }
+}

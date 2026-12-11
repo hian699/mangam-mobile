@@ -1,0 +1,125 @@
+name: Build mobile packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      sign_ios:
+        description: Export an ad hoc IPA (requires the ios-signing environment)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  RUST_VERSION: '1.100.1'
+  PARALLAX_VERSION: '0.8.0'
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  android:
+    name: Android APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      NDK_VERSION: '27.1.12297006'
+      BUILD_TOOLS_VERSION: '36.0.0'
+      # Avoid retaining Rust debug symbols for both ABIs on the hosted runner.
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install Android SDK and NDK
+        run: |
+          sdkmanager --install "platform-tools" "platforms;android-35" \
+            "build-tools;$BUILD_TOOLS_VERSION" "ndk;$NDK_VERSION"
+          printf 'ANDROID_NDK_HOME=%s\n' "$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+      - name: Install Rust and Parallax
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target aarch64-linux-android,x86_64-linux-android
+          rustup override set "$RUST_VERSION"
+          cargo install cargo-parallax --version "=$PARALLAX_VERSION" --locked
+      - name: Build and verify debug APK
+        run: |
+          cargo fetch --locked
+          cargo parallax build android --apk
+          git diff --exit-code -- Cargo.lock
+          apk=target/parallax/android/mangam-mobile/build/outputs/apk/debug/mangam-mobile-debug.apk
+          "$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION/apksigner" verify "$apk"
+          for abi in arm64-v8a x86_64; do
+            unzip -l "$apk" "lib/$abi/libmangam_mobile.so"
+          done
+      - name: Upload Android APK
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: hien-truyen-android-debug
+          path: target/parallax/android/mangam-mobile/build/outputs/apk/debug/mangam-mobile-debug.apk
+          if-no-files-found: error
+          compression-level: 0
+
+  ios:
+    name: iOS device build
+    runs-on: macos-26
+    timeout-minutes: 60
+    # Restrict ios-signing to trusted branches in the environment's deployment rules.
+    environment: ${{ inputs.sign_ios && 'ios-signing' || 'ios-build' }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Set up the iOS build tools
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          # GPUI compiles its Metal shaders at build time.
+          if ! xcrun --sdk iphoneos metal --version; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+      - name: Install Rust and Parallax
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target aarch64-apple-ios
+          rustup override set "$RUST_VERSION"
+          cargo install cargo-parallax --version "=$PARALLAX_VERSION" --locked
+      - name: Build iOS device app and generate Xcode project
+        run: |
+          cargo fetch --locked
+          cargo parallax build ios --release
+          git diff --exit-code -- Cargo.lock
+      - name: Zip unsigned device app
+        if: ${{ !inputs.sign_ios }}
+        run: |
+          ditto -c -k --keepParent \
+            target/parallax/ios/mangam-mobile/build/Release-iphoneos/Runner.app \
+            hien-truyen-ios-unsigned-app.zip
+      - name: Upload unsigned device app (not installable)
+        if: ${{ !inputs.sign_ios }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: hien-truyen-ios-unsigned-app
+          path: hien-truyen-ios-unsigned-app.zip
+          if-no-files-found: error
+          compression-level: 0
+      - name: Sign and export ad hoc IPA
+        if: ${{ inputs.sign_ios }}
+        env:
+          IOS_CERTIFICATE_P12_BASE64: ${{ secrets.IOS_CERTIFICATE_P12_BASE64 }}
+          IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+          IOS_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_PROVISIONING_PROFILE_BASE64 }}
+        run: bash .github/scripts/export-ios-ipa.sh
+      - name: Upload signed IPA
+        if: ${{ inputs.sign_ios }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: hien-truyen-ios-ad-hoc
+          path: hien-truyen-ios-ad-hoc.ipa
+          if-no-files-found: error
+          compression-level: 0
