@@ -51,7 +51,97 @@ pub struct Manga {
     pub author: Option<String>,
     pub author_name: Option<String>,
     pub description: Option<serde_json::Value>,
-    pub chapters_count: u64,
+    pub chapters_count: Option<u64>,
+    pub panorama_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct HomeManga {
+    #[serde(flatten)]
+    pub manga: Manga,
+    pub status: Option<String>,
+    pub release_year: Option<u32>,
+    pub rating_avg: Option<f64>,
+    #[serde(default)]
+    pub rating_count: u64,
+    #[serde(default)]
+    pub view_count: u64,
+    #[serde(default)]
+    pub follower_count: u64,
+    pub last_chapter_number: Option<f64>,
+    pub last_chapter_approved_at: Option<String>,
+    pub tags: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+pub struct HomeShelves {
+    pub latest: Vec<HomeManga>,
+    pub random: Vec<HomeManga>,
+    pub trending: Vec<HomeManga>,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct Topic {
+    pub key: String,
+    pub label: String,
+}
+
+impl Topic {
+    pub fn slug(&self) -> Option<&str> {
+        self.key
+            .strip_prefix("tag:")
+            .filter(|slug| !slug.is_empty())
+    }
+}
+
+#[derive(Deserialize)]
+pub struct GenreRanking {
+    pub label: String,
+    pub items: Vec<HomeManga>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecentComments {
+    pub items: Vec<RecentComment>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct RecentComment {
+    pub id: String,
+    pub content: serde_json::Value,
+    pub created_at: String,
+    pub user: Option<CommentAuthor>,
+    pub manga: Manga,
+}
+
+#[derive(Deserialize)]
+pub struct CommentAuthor {
+    pub display_name: Option<String>,
+    pub username: Option<String>,
+    pub avatar_url: Option<String>,
+}
+
+pub fn featured_titles(rows: Vec<HomeManga>) -> Vec<HomeManga> {
+    let featured: Vec<_> = rows
+        .into_iter()
+        .filter(|row| {
+            (row.last_chapter_number.is_some() || row.last_chapter_approved_at.is_some())
+                && (row.view_count >= 100 || row.follower_count >= 10 || row.rating_count >= 3)
+        })
+        .take(8)
+        .collect();
+    if featured.len() < 3 {
+        Vec::new()
+    } else {
+        featured
+    }
+}
+
+#[derive(Deserialize)]
+struct Data<T> {
+    data: T,
 }
 
 impl Manga {
@@ -63,28 +153,41 @@ impl Manga {
     }
 
     pub fn summary(&self) -> Option<String> {
-        fn collect(value: &serde_json::Value, out: &mut Vec<String>) {
-            if let Some(s) = value.as_str() {
-                out.push(s.to_owned());
-            } else if let Some(s) = value.get("text").and_then(|v| v.as_str()) {
-                out.push(s.to_owned());
-            } else if let Some(nodes) = value.get("content").and_then(|v| v.as_array()) {
-                for node in nodes {
-                    collect(node, out);
-                }
-                if matches!(
-                    value.get("type").and_then(|v| v.as_str()),
-                    Some("paragraph" | "heading")
-                ) {
-                    out.push("\n".into());
-                }
+        plain_text(self.description.as_ref()?)
+    }
+}
+
+pub fn plain_text(value: &serde_json::Value) -> Option<String> {
+    fn collect(value: &serde_json::Value, out: &mut String) {
+        if let Some(s) = value.as_str() {
+            out.push_str(s);
+        } else if let Some(s) = value.get("text").and_then(|v| v.as_str()) {
+            out.push_str(s);
+        } else if let Some(nodes) = value.get("content").and_then(|v| v.as_array()) {
+            for node in nodes {
+                collect(node, out);
+            }
+            if matches!(
+                value.get("type").and_then(|v| v.as_str()),
+                Some("paragraph" | "heading")
+            ) {
+                out.push('\n');
+            }
+        } else if let Some(nodes) = value.as_array() {
+            for node in nodes {
+                collect(node, out);
             }
         }
-        let mut out = Vec::new();
-        collect(self.description.as_ref()?, &mut out);
-        let text = out.concat().trim().to_owned();
-        (!text.is_empty()).then_some(text)
     }
+    let mut text = String::new();
+    // Feed descriptions may contain a serialized tiptap document rather than a JSON object.
+    let document = value
+        .as_str()
+        .filter(|s| s.trim_start().starts_with('{'))
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+    collect(document.as_ref().unwrap_or(value), &mut text);
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_owned())
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -249,6 +352,69 @@ impl Gateway {
         Ok((result.data, next))
     }
 
+    pub fn home_featured(&self) -> Result<Vec<HomeManga>> {
+        self.home::<HomeShelves>("feed", &[("limit", "24")])
+            .map(|feed| featured_titles(feed.trending))
+    }
+
+    pub fn home_shelves(&self) -> Result<HomeShelves> {
+        self.home("shelves", &[])
+    }
+
+    pub fn home_fresh(&self) -> Result<Vec<HomeManga>> {
+        self.home("fresh-24h", &[("limit", "12")])
+    }
+
+    pub fn home_topics(&self) -> Result<Vec<Topic>> {
+        self.home("topics", &[("limit", "10")])
+    }
+
+    pub fn home_views(&self) -> Result<Vec<HomeManga>> {
+        self.home("top-views", &[("limit", "8")])
+    }
+
+    pub fn home_rating(&self) -> Result<Vec<HomeManga>> {
+        self.home("top-rating", &[("limit", "8")])
+    }
+
+    pub fn home_genres(&self) -> Result<Vec<GenreRanking>> {
+        self.home("top-genres", &[("genres", "3"), ("per_genre", "6")])
+    }
+
+    fn home<T: DeserializeOwned>(&self, route: &str, query: &[(&str, &str)]) -> Result<T> {
+        self.get::<Data<T>>(&["v1", "home", route], query)
+            .map(|r| r.data)
+    }
+
+    pub fn recent_comments(&self, cursor: Option<&str>) -> Result<RecentComments> {
+        let mut query = vec![("limit", "20")];
+        if let Some(cursor) = cursor {
+            query.push(("cursor", cursor));
+        }
+        self.get::<Data<RecentComments>>(&["v1", "comments", "recent"], &query)
+            .map(|r| r.data)
+    }
+
+    pub fn tag_catalog(&self, slug: &str, page: usize) -> Result<(Vec<Manga>, Option<usize>)> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct TagPage {
+            items: Vec<Manga>,
+            has_next: bool,
+        }
+        let result = self
+            .get::<Data<TagPage>>(
+                &["v1", "tags", slug, "manga"],
+                &[
+                    ("page", &page.saturating_add(1).to_string()),
+                    ("perPage", "24"),
+                ],
+            )?
+            .data;
+        let next = (result.has_next && !result.items.is_empty()).then(|| page.saturating_add(1));
+        Ok((result.items, next))
+    }
+
     pub fn manga(&self, id: &str) -> Result<Manga> {
         #[derive(Deserialize)]
         struct Item {
@@ -383,6 +549,62 @@ mod tests {
             !decode::<Access>(200, json!({"ok":true,"canAccess":false}))
                 .unwrap()
                 .can_access
+        );
+    }
+
+    #[test]
+    fn home_cards_decode_without_a_catalog_chapter_count() {
+        let page: Data<HomeShelves> = decode(200, json!({"ok":true,"data":{
+            "latest":[{"id":"1","slug":"mua-thu","title":"Mùa thu","description":"{\"type\":\"doc\",\"content\":[{\"text\":\"Một câu chuyện\"}]}","last_chapter_number":12.5,"tags":null}],
+            "trending":[],"random":[],"topRated":[]
+        }})).unwrap();
+        let row = &page.data.latest[0];
+        assert_eq!(row.manga.key(), "mua-thu");
+        assert_eq!(row.manga.chapters_count, None);
+        assert_eq!(row.manga.summary().as_deref(), Some("Một câu chuyện"));
+        assert_eq!(row.last_chapter_number, Some(12.5));
+    }
+
+    #[test]
+    fn featured_requires_three_readable_titles_with_audience_signals_and_keeps_order() {
+        let row = |id, chapter: Option<u32>, views, follows, ratings| {
+            serde_json::from_value::<HomeManga>(
+                json!({"id":id,"title":"Truyện","last_chapter_number":chapter,
+                "view_count":views,"follower_count":follows,"rating_count":ratings}),
+            )
+            .unwrap()
+        };
+        let first = row("views", Some(0), 100, 0, 0);
+        let second = row("follows", Some(1), 0, 10, 0);
+        let third = row("ratings", Some(1), 0, 0, 3);
+        assert!(featured_titles(vec![first.clone(), second.clone()]).is_empty());
+        let featured = featured_titles(vec![
+            row("unreadable", None, 1000, 0, 0),
+            first,
+            row("low", Some(1), 99, 9, 2),
+            second,
+            third,
+        ]);
+        let ids: Vec<_> = featured.iter().map(|r| r.manga.id.as_str()).collect();
+        assert_eq!(ids, ["views", "follows", "ratings"]);
+        assert_eq!(
+            featured_titles(vec![row("readable", Some(1), 100, 0, 0); 24]).len(),
+            8
+        );
+    }
+
+    #[test]
+    fn recent_comments_decode_public_links_and_opaque_cursor() {
+        let page: Data<RecentComments> = decode(200, json!({"ok":true,"data":{
+            "items":[{"id":"c1","created_at":"2026-01-01T09:00:00Z","user":null,
+                "content":{"type":"doc","content":[{"type":"paragraph","content":[{"text":"Truyện hay"}]}]},
+                "manga":{"id":"m1","title":"Mùa thu","slug":null}}], "nextCursor":"example-cursor"
+        }})).unwrap();
+        assert_eq!(page.data.next_cursor.as_deref(), Some("example-cursor"));
+        assert_eq!(page.data.items[0].manga.key(), "m1");
+        assert_eq!(
+            plain_text(&page.data.items[0].content).as_deref(),
+            Some("Truyện hay")
         );
     }
 

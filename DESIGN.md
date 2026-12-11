@@ -1,23 +1,25 @@
 ---
 name: Hiên Truyện Mobile
-description: Sơn Mài Khảm Trai for a cover-first native reader.
+description: Sơn Mài Khảm Trai for native discovery and reading.
 colors:
-  pearl-ground: "#f2eff7"
-  plum-ink: "#23192f"
-  pearl-surface: "#e8e1f0"
-  royal-plum: "#57318b"
+  pearl-ground: "#f4f2f8"
+  plum-ink: "#1a1426"
+  pearl-surface: "#ece8f4"
+  royal-plum: "#542f96"
   light-on-primary: "#ffffff"
-  light-muted: "#5b4f68"
-  light-border: "#cfc4da"
+  light-muted: "#564d6b"
+  light-border: "#d4cddd"
   light-inlay: "#b3915f"
-  obsidian-ground: "#15101c"
-  night-ink: "#f3edf9"
-  night-surface: "#241b30"
-  amethyst: "#c9a4f5"
-  dark-on-primary: "#2c153e"
-  dark-muted: "#c5b7d1"
-  dark-border: "#493a56"
+  obsidian-ground: "#100c18"
+  night-ink: "#f1eef6"
+  night-surface: "#191326"
+  amethyst: "#7a55d1"
+  dark-on-primary: "#faf8fd"
+  dark-muted: "#b6aec6"
+  dark-border: "#32293d"
   dark-inlay: "#997b50"
+  spotlight-coral: "#d93430"
+  spotlight-gold: "#d8b36a"
 spacing:
   shelf-gutter: "12px"
   screen-inset: "16px"
@@ -41,11 +43,11 @@ components:
 
 **Creative North Star: "Sơn Mài Khảm Trai"**
 
-Pearl by day, obsidian-plum by night. Hiên Truyện keeps its original mark and a single warm inlay line below the discovery bar. Manga artwork provides the color and detail; the surrounding interface stays quiet.
+Pearl by day, obsidian-plum by night. The guest home follows the supplied narrow web reference: original mark and menu, a dark featured stage, quick topics, two-column shelves, comments, rankings, and footer. Real covers supply most of the color.
 
 **Key Characteristics:**
-- OS-driven light and dark themes.
-- Cover-first browsing with title and chapter count outside the image.
+- OS-driven light and dark themes; the featured stage stays dark in both.
+- Native home controls and only public gateway data.
 - Reader images keep their aspect ratio and are not cropped.
 
 ## Colors
@@ -54,11 +56,11 @@ Royal plum and amethyst are the same interactive role in different appearances. 
 
 ## Typography
 
-Use Parallax's OS-scaled heading, body, muted, and caption roles. Keep Vietnamese diacritics legible and let title and chapter rows grow with text. Vietnamese copy names the action directly.
+Use Parallax's system font and OS text scaling. Keep Vietnamese diacritics legible and let title and chapter rows grow with text. The web's Bricolage Grotesque and Be Vietnam Pro are not bundled in the native app.
 
 ## Layout
 
-The shelf uses a 12-unit column gap and 16-unit side insets, with two columns at phone widths. At content widths of 540, 720, and 960, it expands to three, four, and five columns. The reader uses the available safe-area width up to 700 logical points. Parallax Scaffold handles safe-area and keyboard insets.
+Home keeps the reference's 12-unit column gap and 16-unit side insets, with two columns on narrow phones and three, four, or five columns from content widths of 480, 640, and 960. The latest and tag results keep the catalog breakpoints at 540, 720, and 960. The reader uses the available safe-area width up to 700 logical points. Parallax Scaffold handles safe-area and keyboard insets.
 
 ## Elevation & Depth
 
@@ -66,9 +68,10 @@ Do not add shadows to the cover shelf. Use tonal separation for empty art and a 
 
 ## Components
 
-- **Top bar:** original mark and a labeled search action at the root; Back on pushed screens.
-- **Covers:** 2:3 slots, clipped rounded corners, and a neutral fallback when the cover is unavailable. The entire title tile opens details.
-- **Controls:** Parallax buttons and text input, with labeled icon actions. Use plum for search submission and forward reading; use an outline for secondary actions.
+- **Top bar:** original mark and a labeled menu at home; Back on pushed screens.
+- **Spotlight:** a dark cover/panorama stage, 11:16 portrait, coral “Đọc ngay” action, and manual arrows and dots. The action opens manga details, not a chapter directly. The stage is omitted if fewer than three titles meet the web's featured criteria.
+- **Cards:** the supplied screenshot's two-column cover layout takes precedence over the current committed web editorial lead/list treatment. Home posters use 11:16; catalog results use 2:3. A full card opens details.
+- **Controls:** native buttons and text fields. Plum marks primary navigation outside the spotlight; outlines mark secondary actions.
 - **Chapter pages:** art in gateway order, including virtual pages, with progress and chunk navigation outside the artwork.
 
 ## Do's and Don'ts

@@ -4,14 +4,14 @@ Guest discovery, search, manga details and chapter reading on Android and iOS. M
 
 ## Direction contract
 
-THESIS: A quiet shelf of recent releases, not a rotating marketing hero.
+THESIS: The same Hiên Truyện discovery page shown on the mobile web, rendered entirely by GPUI.
 
-OWN-WORLD: Pearl and plum chrome, original mark, one warm inlay seam; cover art supplies the color.
+OWN-WORLD: Inherit the web pearl and obsidian-plum colors, coral spotlight action, inlay accents, and original mark. Real cover art and the gateway feed drive the page.
 
-STORY: Scan covers, search by title, pick a chapter and read it in issue order. Access gates explain what happened.
+STORY: Flip through featured titles, browse topics, fresh releases, recent updates, discovery, and rankings, then open a title and read it with the existing guest access rules.
 
-FIRST VIEWPORT: Brand and search above the seam; Mới cập nhật above a uniform two-column cover shelf on phones. The covers are the primary action.
+FIRST VIEWPORT: Brand and menu above a full-width spotlight, centered cover and title, “Đọc ngay”, and carousel controls. The quick topics and cover shelves follow in web order.
 
-FORM: Cover shelf, dealt lead at position 3; seed:959c29559d1da1ee. The seam gives way to edge-to-edge art inside the reader; navigation uses immediate cuts and native scrolling.
+FORM: seed: none (pinned). The supplied mobile web screenshots and source are the visual reference.
 
 FINISH: unreviewed and undocumented is unfinished; this build ends with the finish review, the verdict, DESIGN.md, and every shipping raster carrying its provenance

@@ -62,6 +62,8 @@ The default origin is `https://hientruyen.online`. Set the **build-time** enviro
 
 The app uses the existing public catalog, chapter-list, access, and paginated reader endpoints. It uses signed image URLs as issued, does not store them on disk, and reissues the page request when the reader taps **Tải lại ảnh**. It preserves the server's page order, including group credits and donation cards. It does not send sign-in credentials or bypass verification: a gateway that requires sign-in or a human verification flow for chapter images will block native guest reading. Use a deployment where approved guest reading through this client is supported; do not disable production safeguards to unblock the MVP.
 
+See [Account and Turnstile configuration](docs/auth-configuration.md) for the verified web/backend settings, a staging checklist, and what is still needed before the native app can sign in.
+
 ## Verify
 
 ```sh
