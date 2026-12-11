@@ -166,7 +166,6 @@ impl PageInfo {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Pages {
-    pub rev: i64,
     pub total_real_pages: usize,
     pub pages: Vec<PageInfo>,
     pub chunk: Chunk,
@@ -272,12 +271,10 @@ impl Gateway {
         Ok((result.data, next))
     }
 
-    pub fn pages(&self, id: &str, start: usize, check_access: bool) -> Result<Pages> {
-        if check_access {
-            let access: Access = self.get(&["v1", "chapters", id, "access"], &[])?;
-            if !access.can_access {
-                return Err(Failure::Restricted);
-            }
+    pub fn pages(&self, id: &str, start: usize) -> Result<Pages> {
+        let access: Access = self.get(&["v1", "chapters", id, "access"], &[])?;
+        if !access.can_access {
+            return Err(Failure::Restricted);
         }
         self.get(
             &["v1", "chapters", id, "pages"],

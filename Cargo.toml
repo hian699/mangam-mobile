@@ -22,3 +22,7 @@ url = "2"
 
 [package.metadata.parallax.android]
 permissions = ["android.permission.INTERNET"]
+
+# MuMu's Vulkan driver crashes in vkSetDebugUtilsObjectNameEXT.
+[profile.dev.package.wgpu-types]
+debug-assertions = false

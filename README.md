@@ -7,8 +7,10 @@ A Vietnamese-first guest manga reader. Android and iOS render the same Rust/GPUI
 1. Install Rust 1.100 or newer and the pinned packaging tool:
 
    ```sh
-   cargo install cargo-parallax --version 0.8.0 --locked
+   cargo install cargo-parallax --version 0.8.0 --locked --features resvg/raster-images
    ```
+
+   The raster feature is required for the PNG artwork embedded in the launcher icon.
 
 2. From this repository, choose a platform:
 
@@ -19,6 +21,20 @@ A Vietnamese-first guest manga reader. Android and iOS render the same Rust/GPUI
    | Windows desktop preview | Visual Studio Build Tools with the C++ toolchain | `cargo run --locked` |
 
    Android requires both Rust targets because the default APK contains ARM64 and x86_64. On Intel Macs use `x86_64-apple-ios` for the simulator. A local run on a physical iPhone needs a configured Apple development team (`ios.team` in `parallax.toml`). Use `cargo parallax build android --apk` for a debug APK or `cargo parallax build ios` for a device bundle.
+
+## Debug with MuMuPlayer on Windows
+
+Start your MuMu instance. In PowerShell, run the commands below from its `nx_main` directory (or use copies of `adb` and `mumu-cli` on your `PATH`). Replace `0` with the instance index and use the serial printed by `adb devices` if it differs from the example.
+
+```powershell
+.\mumu-cli.exe adb -v 0 -c connect
+.\adb.exe devices
+.\adb.exe -s 127.0.0.1:16384 install -r 'C:\path\to\mangam-mobile-debug.apk'
+.\adb.exe -s 127.0.0.1:16384 shell am start -n online.hientruyen.reader/io.github.xuckless.parallax.ParallaxActivity
+.\adb.exe -s 127.0.0.1:16384 logcat -b crash -d
+```
+
+Use the APK from GitHub Actions if Parallax 0.8.0 reports `no package with manifest` on Windows: the CLI can miscompare the canonical Windows path with Cargo's manifest path. Rebuild older debug APKs if they crash during Vulkan startup in MuMu.
 
 ## Build APK and IPA on GitHub Actions
 

@@ -91,7 +91,6 @@ struct Reading {
     next: Option<usize>,
     end: usize,
     total: usize,
-    rev: Option<i64>,
     pages: Vec<(PageInfo, Option<Result<Art, Failure>>)>,
     busy: bool,
     error: Option<Failure>,
@@ -106,7 +105,6 @@ impl Reading {
             next: None,
             end: 0,
             total: 0,
-            rev: None,
             pages: Vec::new(),
             busy: false,
             error: None,
@@ -401,7 +399,7 @@ impl Reader {
         let chapter = reading.chapter.id.clone();
         let gateway = self.gateway.clone();
         let request = gateway.clone();
-        let task = cx.background_spawn(async move { request?.pages(&chapter, start, true) });
+        let task = cx.background_spawn(async move { request?.pages(&chapter, start) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let sources = this
@@ -411,7 +409,6 @@ impl Reader {
                     };
                     let sources = match result {
                         Ok(batch) => {
-                            view.rev = Some(batch.rev);
                             view.start = batch.chunk.chunk_start_page;
                             view.end = batch.chunk.chunk_end_page;
                             view.total = batch.total_real_pages;
