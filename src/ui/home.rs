@@ -1,16 +1,9 @@
+use super::widgets::*;
 use super::{Cover, INLAY_DARK, INLAY_LIGHT, NAME, Reader, discovery::Destination};
 use crate::api::{
     Failure, Gateway, GenreRanking, HomeManga, HomeShelves, RecentComment, Topic, plain_text,
 };
-use parallax::{
-    gpui::{
-        Div, ElementId, FontWeight, ObjectFit, Role, Stateful, img, linear_color_stop,
-        linear_gradient, rems, rgba,
-    },
-    icons::icon,
-    prelude::*,
-    widgets::{AppBar, Text},
-};
+use gpui_kit::*;
 
 const STAGE: u32 = 0x100c18;
 const GOLD: u32 = 0xd8b36a;
@@ -18,6 +11,7 @@ const CORAL: u32 = 0xd93430;
 const PEARL: u32 = 0xfaf8fd;
 const MIST: u32 = 0xcfc7df;
 const LATEST: &str = "Cập nhật mới";
+const FIRST_SHELF_ROW: usize = 5;
 
 type Load<T> = Option<Result<T, Failure>>;
 
@@ -58,7 +52,7 @@ fn text(size: f32) -> Div {
     div().text_size(rems(size / 16.))
 }
 
-fn fade(angle: f32, from: u32, to: u32) -> parallax::gpui::Background {
+fn fade(angle: f32, from: u32, to: u32) -> gpui_kit::Background {
     linear_gradient(
         angle,
         linear_color_stop(rgba(from), 0.),
@@ -91,9 +85,9 @@ fn slide_art(hero: &[HomeManga], index: usize) -> Vec<String> {
     };
     let next = &hero[(index + 1) % hero.len()].manga;
     [
-        next.cover_url.clone(),
-        row.manga.panorama_url.clone(),
         row.manga.cover_url.clone(),
+        row.manga.panorama_url.clone(),
+        next.cover_url.clone(),
     ]
     .into_iter()
     .flatten()
@@ -129,22 +123,31 @@ impl Reader {
             cx,
         );
         self.load_home_section(Gateway::home_topics, |h| &mut h.topics, |_, _, _| {}, cx);
-        self.load_home_section(Gateway::home_fresh, |h| &mut h.fresh, Self::home_covers, cx);
+        self.load_home_section(
+            Gateway::home_fresh,
+            |h| &mut h.fresh,
+            |this, rows, cx| this.home_first_shelf(rows, cx),
+            cx,
+        );
         self.load_home_section(
             Gateway::home_shelves,
             |h| &mut h.shelves,
             |this, shelves, cx| {
-                for rows in [&shelves.latest, &shelves.random, &shelves.trending] {
-                    this.home_covers(rows, cx);
-                }
+                this.home_first_shelf(&shelves.latest, cx);
+                this.home_covers(&shelves.random, cx);
             },
             cx,
         );
-        self.load_home_section(Gateway::home_views, |h| &mut h.views, Self::home_covers, cx);
+        self.load_home_section(
+            Gateway::home_views,
+            |h| &mut h.views,
+            |this, rows, cx| this.home_covers(rows, cx),
+            cx,
+        );
         self.load_home_section(
             Gateway::home_rating,
             |h| &mut h.rating,
-            Self::home_covers,
+            |this, rows, cx| this.home_covers(rows, cx),
             cx,
         );
         self.load_home_section(
@@ -187,7 +190,19 @@ impl Reader {
         cx.notify();
     }
 
-    fn home_covers(&mut self, rows: &Vec<HomeManga>, cx: &mut Context<Self>) {
+    fn home_first_shelf(&mut self, rows: &[HomeManga], cx: &mut Context<Self>) {
+        let (first, rest) = rows.split_at(rows.len().min(FIRST_SHELF_ROW));
+        self.fetch_art(
+            first
+                .iter()
+                .filter_map(|row| row.manga.cover_url.as_deref()),
+            true,
+            cx,
+        );
+        self.home_covers(rest, cx);
+    }
+
+    fn home_covers(&mut self, rows: &[HomeManga], cx: &mut Context<Self>) {
         self.fetch_art(
             rows.iter().filter_map(|row| row.manga.cover_url.as_deref()),
             false,
@@ -252,11 +267,15 @@ impl Reader {
             .child(text(19.).font_weight(FontWeight::BOLD).child(NAME))
     }
 
-    pub(super) fn home_bar(&self, bar: AppBar, cx: &Context<Self>) -> AppBar {
-        let dark = self.home.hero.is_none()
-            || !rows(&self.home.hero).is_empty()
-            || cx.theme().appearance == Appearance::Dark;
-        let color = if dark {
+    #[cfg(target_os = "ios")]
+    pub(super) fn home_has_spotlight(&self) -> bool {
+        !rows(&self.home.hero).is_empty()
+    }
+
+    pub(super) fn home_bar(&self, bar: AppBar, native: bool, cx: &Context<Self>) -> AppBar {
+        let dark =
+            self.home.hero.is_none() || !rows(&self.home.hero).is_empty() || cx.theme().is_dark();
+        let color: Hsla = if dark {
             rgb(PEARL).into()
         } else {
             cx.theme().colors.foreground
@@ -266,21 +285,26 @@ impl Reader {
         } else {
             ("menu", "Mở menu")
         };
-        bar.when(dark, |b| b.bg(rgb(STAGE)))
-            .title_content(self.brand().text_color(color))
-            .action(
-                Button::new("home-menu")
-                    .variant(ButtonVariant::Ghost)
-                    .icon(icon(glyph).color(color))
-                    .accessibility_label(name)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.menu_open = !this.menu_open;
-                        if this.menu_open {
-                            this.top().scroll.set_offset(super::point(px(0.), px(0.)));
-                        }
-                        cx.notify();
-                    })),
-            )
+        let bar = bar
+            .when(dark, |b| b.bg(rgb(STAGE)))
+            .title_content(self.brand().text_color(color));
+        if native {
+            return bar.action(div().w(px(48.)));
+        }
+        bar.action(
+            Button::new("home-menu")
+                .with_size(px(48.))
+                .ghost()
+                .icon(icon(glyph).text_color(color))
+                .accessibility_label(name)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.menu_open = !this.menu_open;
+                    if this.menu_open {
+                        this.top().scroll.set_offset(super::point(px(0.), px(0.)));
+                    }
+                    cx.notify();
+                })),
+        )
     }
 
     pub(super) fn home_view(&self, width: f32, viewport: f32, cx: &Context<Self>) -> AnyElement {
@@ -290,7 +314,7 @@ impl Reader {
             let colors = &cx.theme().colors;
             body = body.child(
                 div()
-                    .bg(colors.surface)
+                    .bg(colors.muted)
                     .border_b_1()
                     .border_color(colors.border)
                     .p_4()
@@ -309,31 +333,49 @@ impl Reader {
                     .child(self.action(
                         "menu-search",
                         "Tìm kiếm nâng cao",
-                        |this, _, cx| this.open_discovery(Destination::Advanced, cx),
+                        |this, window, cx| this.open_discovery(Destination::Advanced, window, cx),
                         cx,
                     ))
                     .child(self.action(
                         "menu-explore",
                         "Khám phá",
-                        |this, _, cx| this.open_discovery(Destination::Explore, cx),
+                        |this, window, cx| this.open_discovery(Destination::Explore, window, cx),
                         cx,
                     ))
                     .child(self.action(
                         "menu-trending",
                         "Thịnh hành",
-                        |this, _, cx| this.open_discovery(Destination::Trending, cx),
+                        |this, window, cx| this.open_discovery(Destination::Trending, window, cx),
                         cx,
                     ))
                     .child(self.action(
                         "menu-tags",
                         "Thể loại",
-                        |this, _, cx| this.open_tags(cx),
+                        |this, window, cx| this.open_tags(window, cx),
                         cx,
                     ))
                     .child(self.action(
                         "menu-groups",
                         "Nhóm dịch",
                         |this, _, cx| this.open_groups(cx),
+                        cx,
+                    ))
+                    .child(self.action(
+                        "menu-catalog",
+                        "Danh mục",
+                        |this, _, cx| this.open_creator_catalog(cx),
+                        cx,
+                    ))
+                    .child(self.action(
+                        "menu-settings",
+                        "Cài đặt",
+                        |this, _, cx| this.push(super::Screen::Settings, cx),
+                        cx,
+                    ))
+                    .child(self.action(
+                        "menu-inbox",
+                        "Thông báo",
+                        |this, _, cx| this.open_inbox(cx),
                         cx,
                     ))
                     .child(self.action(
@@ -390,7 +432,7 @@ impl Reader {
                             .items_center()
                             .border_1()
                             .border_color(colors.border)
-                            .bg(colors.surface)
+                            .bg(colors.muted)
                             .child(text(13.).child(title.clone()))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.open_browse(title.clone(), Some(slug.clone()), cx)
@@ -445,7 +487,7 @@ impl Reader {
             &home.genres.as_ref().map(|r| r.is_err()),
         ];
         if phases.iter().any(|state| state.is_none()) {
-            sections = sections.child(Text::muted("Đang tải trang chủ…"));
+            sections = sections.child(CopyText::muted("Đang tải trang chủ…"));
         } else if phases.contains(&&Some(true)) {
             sections = sections.child(
                 div()
@@ -453,7 +495,7 @@ impl Reader {
                     .flex_col()
                     .items_start()
                     .gap_2()
-                    .child(Text::muted("Một số mục trang chủ không tải được."))
+                    .child(CopyText::muted("Một số mục trang chủ không tải được."))
                     .child(self.action(
                         "retry-home",
                         "Thử lại",
@@ -527,7 +569,7 @@ impl Reader {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(icon(glyph).size(px(18.)).color(rgb(PEARL)))
+                    .child(icon(glyph).size(px(18.)).text_color(rgb(PEARL)))
                     .on_click(cx.listener(move |this, _, _, cx| this.change_slide(index, cx))),
             );
         }
@@ -584,7 +626,7 @@ impl Reader {
             .items_center()
             .gap_2()
             .text_color(rgb(0xffffff))
-            .child(icon("book-open").size(px(16.)).color(rgb(0xffffff)))
+            .child(icon("book-open").size(px(16.)).text_color(rgb(0xffffff)))
             .child(
                 text(14.)
                     .font_weight(FontWeight::SEMIBOLD)
@@ -660,7 +702,7 @@ impl Reader {
     }
 
     fn section_title(&self, title: &'static str, size: f32, cx: &Context<Self>) -> Div {
-        let inlay = if cx.theme().appearance == Appearance::Dark {
+        let inlay = if cx.theme().is_dark() {
             INLAY_DARK
         } else {
             INLAY_LIGHT
@@ -719,7 +761,7 @@ impl Reader {
                         .child(
                             icon("arrow-right")
                                 .size(px(14.))
-                                .color(colors.muted_foreground),
+                                .text_color(colors.muted_foreground),
                         )
                         .on_click(
                             cx.listener(|this, _, _, cx| this.open_browse(LATEST.into(), None, cx)),
@@ -737,7 +779,7 @@ impl Reader {
                     .min_w_0()
                     .overflow_hidden()
                     .rounded_lg()
-                    .bg(colors.surface)
+                    .bg(colors.muted)
                     .border_1()
                     .border_color(colors.border)
                     .child(
@@ -825,7 +867,7 @@ impl Reader {
                     .rounded_xl()
                     .border_1()
                     .border_color(colors.border)
-                    .bg(colors.surface)
+                    .bg(colors.muted)
                     .p_4()
                     .flex()
                     .flex_col()
@@ -872,7 +914,7 @@ impl Reader {
                         .child(
                             icon("book-open")
                                 .size(px(14.))
-                                .color(colors.muted_foreground),
+                                .text_color(colors.muted_foreground),
                         )
                         .child(
                             text(13.)
@@ -887,16 +929,18 @@ impl Reader {
             );
         }
         if home.comments_busy {
-            section = section.child(Text::muted("Đang tải bình luận…"));
+            section = section.child(CopyText::muted("Đang tải bình luận…"));
         } else if let Some(error) = home.comments_error {
-            section = section.child(Text::muted(error.text())).child(self.action(
-                "retry-comments",
-                "Thử lại",
-                |this, _, cx| this.load_comments(cx),
-                cx,
-            ));
+            section = section
+                .child(CopyText::muted(error.text()))
+                .child(self.action(
+                    "retry-comments",
+                    "Thử lại",
+                    |this, _, cx| this.load_comments(cx),
+                    cx,
+                ));
         } else if home.comments.is_empty() {
-            section = section.child(Text::muted("Chưa có bình luận mới."));
+            section = section.child(CopyText::muted("Chưa có bình luận mới."));
         } else if home.comments_cursor.is_some() {
             section = section.child(self.action(
                 "more-comments",
@@ -948,7 +992,7 @@ impl Reader {
                         .enumerate()
                         .map(|(panel, (title, rows, rating))| {
                             div()
-                                .bg(colors.surface)
+                                .bg(colors.muted)
                                 .rounded_xl()
                                 .border_1()
                                 .border_color(colors.border)
@@ -1019,7 +1063,7 @@ impl Reader {
     fn home_footer(&self, width: f32, cx: &Context<Self>) -> Div {
         let colors = &cx.theme().colors;
         div()
-            .bg(colors.surface)
+            .bg(colors.muted)
             .border_t_1()
             .border_color(colors.border)
             .py_8()
@@ -1032,7 +1076,7 @@ impl Reader {
                     .flex_col()
                     .gap_3()
                     .child(self.brand())
-                    .child(Text::muted(
+                    .child(CopyText::muted(
                         "Đọc truyện tranh miễn phí, cập nhật chương mới mỗi ngày.",
                     ))
                     .child(
@@ -1043,7 +1087,9 @@ impl Reader {
                             .child(self.action(
                                 "footer-search",
                                 "Tìm truyện",
-                                |this, _, cx| this.open_discovery(Destination::Advanced, cx),
+                                |this, window, cx| {
+                                    this.open_discovery(Destination::Advanced, window, cx)
+                                },
                                 cx,
                             ))
                             .child(self.action(

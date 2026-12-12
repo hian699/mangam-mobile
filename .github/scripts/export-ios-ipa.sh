@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run on the macOS CI runner after Parallax has generated the Xcode project.
+# Run on the macOS CI runner after building the device app.
 set -euo pipefail
 umask 077
 
@@ -7,7 +7,8 @@ umask 077
 : "${IOS_CERTIFICATE_PASSWORD:?Set this secret in the ios-signing environment}"
 : "${IOS_PROVISIONING_PROFILE_BASE64:?Set this secret in the ios-signing environment}"
 
-project=target/parallax/ios/mangam-mobile/Runner.xcodeproj
+app=target/mobile-ios/aarch64-apple-ios/HienTruyen.app
+test -x "$app/hien-truyen-reader"
 bundle_id=online.hientruyen.reader
 work=$(mktemp -d "${RUNNER_TEMP:?}/hien-ios.XXXXXX")
 keychain="$work/build.keychain-db"
@@ -63,46 +64,14 @@ unset IOS_CERTIFICATE_PASSWORD
 security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" >/dev/null
 security list-keychains -d user -s "$keychain" ${original_keychains[@]+"${original_keychains[@]}"}
 
-profiles_dir="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
-mkdir -p "$profiles_dir"
-profile_path="$profiles_dir/$profile_id.mobileprovision"
-if [[ ! -e "$profile_path" ]]; then
-  install -m 600 "$work/app.mobileprovision" "$profile_path"
-  installed_profile="$profile_path"
-fi
-
-xcodebuild -project "$project" -scheme Runner -configuration Release \
-  -destination 'generic/platform=iOS' -archivePath "$work/Runner.xcarchive" \
-  CODE_SIGNING_ALLOWED=YES CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY='Apple Distribution' \
-  DEVELOPMENT_TEAM="$team_id" PROVISIONING_PROFILE_SPECIFIER="$profile_id" \
-  SKIP_INSTALL=NO archive
-
-# Xcode's current name for ad hoc export is release-testing.
-export_options="$work/ExportOptions.plist"
-plutil -create xml1 "$export_options"
-plutil -insert method -string release-testing "$export_options"
-plutil -insert signingStyle -string manual "$export_options"
-plutil -insert signingCertificate -string 'Apple Distribution' "$export_options"
-plutil -insert teamID -string "$team_id" "$export_options"
-plutil -insert provisioningProfiles -dictionary "$export_options"
-# PlistBuddy treats dots in the bundle identifier as literal dictionary-key characters.
-/usr/libexec/PlistBuddy -c "Add :provisioningProfiles:$bundle_id string $profile_id" "$export_options"
-
-xcodebuild -exportArchive -archivePath "$work/Runner.xcarchive" \
-  -exportPath "$work/export" -exportOptionsPlist "$export_options"
-
-shopt -s nullglob
-ipas=("$work/export/"*.ipa)
-if [[ ${#ipas[@]} -ne 1 ]]; then
-  printf '%s\n' 'Expected exactly one exported IPA.' >&2
-  exit 1
-fi
-unzip -q "${ipas[0]}" 'Payload/*' -d "$work/verify"
-apps=("$work/verify/Payload/"*.app)
-if [[ ${#apps[@]} -ne 1 ]]; then
-  printf '%s\n' 'Expected exactly one app in the IPA payload.' >&2
-  exit 1
-fi
-test -s "${apps[0]}/embedded.mobileprovision"
-codesign --verify --deep --strict "${apps[0]}"
-cp "${ipas[0]}" hien-truyen-ios-ad-hoc.ipa
+mkdir -p "$work/Payload"
+ditto "$app" "$work/Payload/HienTruyen.app"
+app="$work/Payload/HienTruyen.app"
+cp "$work/app.mobileprovision" "$app/embedded.mobileprovision"
+/usr/libexec/PlistBuddy -x -c 'Print :Entitlements' "$work/profile.plist" > "$work/entitlements.plist"
+identity=$(security find-identity -v -p codesigning "$keychain" | awk '/Apple Distribution/ {print $2; exit}')
+test -n "$identity"
+codesign --force --sign "$identity" --keychain "$keychain" --entitlements "$work/entitlements.plist" "$app"
+codesign --verify --strict "$app"
+archive="$PWD/hien-truyen-ios-ad-hoc.ipa"
+ditto -c -k --keepParent "$work/Payload" "$archive"

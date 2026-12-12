@@ -1,4 +1,9 @@
 /target/
+/probes/gpui-mobile/target/
+/probes/gpui-mobile/android/.gradle/
+/probes/gpui-mobile/android/build/
+/probes/gpui-mobile/android/target/
+/probes/gpui-mobile/android/local.properties
 /.impeccable/mocks/
 /.impeccable/questions/
 /.impeccable/review/
@@ -11,3 +16,6 @@
 *.p12
 /hien-truyen-ios-ad-hoc.ipa
 /hien-truyen-ios-unsigned-app.zip
+/mobile/android/.gradle/
+/mobile/android/build/
+/mobile/android/local.properties

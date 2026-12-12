@@ -1,13 +1,43 @@
+use super::widgets::*;
 use super::{List, Reader, Screen};
 use crate::api::{CatalogQuery, CatalogSort, CatalogTag, Failure, Manga};
-use parallax::{
-    gpui::{Div, SharedString, Subscription},
-    prelude::*,
-    widgets::{
-        ControlSize, Heading, Select, SelectItem, SelectState, Text,
-        text_field::{TextField, TextFieldEvent},
-    },
+use gpui_kit::component::{
+    IndexPath,
+    input::{Input, InputEvent, InputState},
+    searchable_list::{SearchableListItem, SearchableVec},
+    select::{Select, SelectState},
 };
+use gpui_kit::*;
+
+#[derive(Clone)]
+struct SelectItem {
+    label: SharedString,
+    value: SharedString,
+}
+impl SelectItem {
+    fn new(label: impl Into<SharedString>) -> Self {
+        Self {
+            label: label.into(),
+            value: "".into(),
+        }
+    }
+    fn value(mut self, value: impl Into<SharedString>) -> Self {
+        self.value = value.into();
+        self
+    }
+}
+impl SearchableListItem for SelectItem {
+    type Value = SharedString;
+    fn title(&self) -> SharedString {
+        self.label.clone()
+    }
+    fn value(&self) -> &Self::Value {
+        &self.value
+    }
+}
+fn index(row: usize) -> Option<IndexPath> {
+    Some(IndexPath::default().row(row))
+}
 
 const STATUSES: [(Option<&str>, &str); 5] = [
     (None, "Tất cả"),
@@ -46,19 +76,21 @@ pub(super) struct Discovery {
     pub(super) applied: CatalogQuery,
     pub(super) revision: u64,
     pub(super) list: List<Manga>,
-    keyword: Entity<TextField>,
-    year: Entity<TextField>,
-    status: Entity<SelectState>,
-    sort: Entity<SelectState>,
-    tag: Option<Entity<SelectState>>,
+    keyword: Entity<InputState>,
+    year: Entity<InputState>,
+    status: Entity<SelectState<SearchableVec<SelectItem>>>,
+    sort: Entity<SelectState<SearchableVec<SelectItem>>>,
+    tag: Option<Entity<SelectState<SearchableVec<SelectItem>>>>,
+    tag_names: Vec<SelectItem>,
     tags_busy: bool,
     tags_error: Option<Failure>,
     show_filters: bool,
+    year_error: bool,
     _events: Vec<Subscription>,
 }
 
 pub(super) struct Tags {
-    keyword: Entity<TextField>,
+    keyword: Entity<InputState>,
     submitted: String,
     rows: Option<Result<Vec<CatalogTag>, Failure>>,
     by_name: bool,
@@ -79,42 +111,45 @@ fn parse_year(value: &str) -> Result<Option<i32>, &'static str> {
 }
 
 impl Reader {
-    pub(super) fn open_discovery(&mut self, destination: Destination, cx: &mut Context<Self>) {
-        let keyword = cx.new(|cx| {
-            TextField::new("discovery-keyword", cx)
-                .label("Tên truyện")
-                .placeholder("Nhập tên truyện")
-        });
-        let year = cx.new(|cx| {
-            TextField::new("discovery-year", cx)
-                .label("Năm phát hành")
-                .placeholder("Ví dụ: 2024")
-        });
+    pub(super) fn open_discovery(
+        &mut self,
+        destination: Destination,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let keyword = cx.new(|cx| InputState::new(window, cx).placeholder("Nhập tên truyện"));
+        let year = cx.new(|cx| InputState::new(window, cx).placeholder("Ví dụ: 2024"));
         let status = cx.new(|cx| {
             SelectState::new(
-                STATUSES
-                    .iter()
-                    .map(|(_, label)| SelectItem::new(*label))
-                    .collect(),
-                Some(0),
+                SearchableVec::new(
+                    STATUSES
+                        .iter()
+                        .map(|(_, label)| SelectItem::new(*label))
+                        .collect::<Vec<_>>(),
+                ),
+                index(0),
+                window,
                 cx,
             )
         });
         let sort = cx.new(|cx| {
             SelectState::new(
-                CatalogSort::ALL
-                    .iter()
-                    .map(|sort| SelectItem::new(sort.label()))
-                    .collect(),
-                Some(destination.default_sort()),
+                SearchableVec::new(
+                    CatalogSort::ALL
+                        .iter()
+                        .map(|sort| SelectItem::new(sort.label()))
+                        .collect::<Vec<_>>(),
+                ),
+                index(destination.default_sort()),
+                window,
                 cx,
             )
         });
         let events = [&keyword, &year]
             .into_iter()
             .map(|field| {
-                cx.subscribe(field, |this, _, event: &TextFieldEvent, cx| {
-                    if matches!(event, TextFieldEvent::Submit) {
+                cx.subscribe(field, |this, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
                         this.apply_discovery(cx);
                     }
                 })
@@ -135,16 +170,18 @@ impl Reader {
                 status,
                 sort,
                 tag: None,
+                tag_names: Vec::new(),
                 tags_busy: false,
                 tags_error: None,
                 show_filters,
+                year_error: false,
                 _events: events,
             })),
             cx,
         );
         self.load_catalog(0, cx);
         if show_filters {
-            self.load_filter_tags(cx);
+            self.load_filter_tags(window, cx);
         }
     }
 
@@ -153,15 +190,8 @@ impl Reader {
         else {
             return;
         };
-        let year = parse_year(view.year.read(cx).text());
-        view.year.update(cx, |field, cx| {
-            field.set_invalid(
-                year.as_ref()
-                    .err()
-                    .map(|message| SharedString::from(*message)),
-                cx,
-            )
-        });
+        let year = parse_year(&view.year.read(cx).value());
+        view.year_error = year.is_err();
         let Ok(year) = year else {
             view.show_filters = true;
             cx.notify();
@@ -171,7 +201,7 @@ impl Reader {
             keyword: view
                 .keyword
                 .read(cx)
-                .text()
+                .value()
                 .trim()
                 .chars()
                 .take(120)
@@ -180,12 +210,14 @@ impl Reader {
             status: view
                 .status
                 .read(cx)
-                .selected_index()
+                .selected_index(cx)
+                .map(|ix| ix.row)
                 .and_then(|index| STATUSES.get(index).and_then(|(value, _)| *value)),
             sort: view
                 .sort
                 .read(cx)
-                .selected_index()
+                .selected_index(cx)
+                .map(|ix| ix.row)
                 .and_then(|index| CatalogSort::ALL.get(index).copied())
                 .unwrap_or_default(),
             tags: view
@@ -212,20 +244,24 @@ impl Reader {
             return;
         };
         for field in [&view.keyword, &view.year] {
-            field.update(cx, |field, cx| field.set_text("", window, cx));
+            field.update(cx, |field, cx| field.set_value("", window, cx));
         }
-        view.status
-            .update(cx, |state, cx| state.set_selected_index(Some(0), cx));
+        view.status.update(cx, |state, cx| {
+            state.set_selected_index(index(0), window, cx)
+        });
         let sort = view.destination.default_sort();
-        view.sort
-            .update(cx, |state, cx| state.set_selected_index(Some(sort), cx));
+        view.sort.update(cx, |state, cx| {
+            state.set_selected_index(index(sort), window, cx)
+        });
         if let Some(tag) = &view.tag {
-            tag.update(cx, |state, cx| state.set_selected_index(Some(0), cx));
+            tag.update(cx, |state, cx| {
+                state.set_selected_index(index(0), window, cx)
+            });
         }
         self.apply_discovery(cx);
     }
 
-    fn load_filter_tags(&mut self, cx: &mut Context<Self>) {
+    fn load_filter_tags(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let id = self.top().id;
         let Some(Screen::Discovery(view)) = self.find(id) else {
             return;
@@ -237,9 +273,9 @@ impl Reader {
         view.tags_busy = true;
         let gateway = self.gateway.clone();
         let task = cx.background_spawn(async move { gateway?.tags("") });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 if let Some(Screen::Discovery(view)) = this.find(id) {
                     view.tags_busy = false;
                     match result {
@@ -252,7 +288,15 @@ impl Reader {
                                             .map(|tag| SelectItem::new(tag.name).value(tag.slug)),
                                     )
                                     .collect();
-                            view.tag = Some(cx.new(|cx| SelectState::new(items, Some(0), cx)));
+                            view.tag_names = items;
+                            view.tag = Some(cx.new(|cx| {
+                                SelectState::new(
+                                    SearchableVec::new(view.tag_names.clone()),
+                                    index(0),
+                                    window,
+                                    cx,
+                                )
+                            }));
                         }
                         Err(error) => view.tags_error = Some(error),
                     }
@@ -271,7 +315,11 @@ impl Reader {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let colors = &cx.theme().colors;
-        let mut filters = div().flex().flex_col().gap_3().child(view.keyword.clone());
+        let mut filters = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(field("Tên truyện", Input::new(&view.keyword)));
         if view.show_filters {
             let row = |a: Div, b: Div| {
                 let row = div().flex().gap_3();
@@ -284,37 +332,43 @@ impl Reader {
                 }
             };
             let sort = div().child(
-                Select::new("discovery-sort", &view.sort)
-                    .label("Sắp xếp")
-                    .size(ControlSize::Large),
+                div()
+                    .child(CopyText::caption("Sắp xếp"))
+                    .child(Select::new(&view.sort).with_size(px(48.))),
             );
             let status = div().child(
-                Select::new("discovery-status", &view.status)
-                    .label("Trạng thái")
-                    .size(ControlSize::Large),
+                div()
+                    .child(CopyText::caption("Trạng thái"))
+                    .child(Select::new(&view.status).with_size(px(48.))),
             );
             let tags = match (&view.tag, view.tags_error) {
                 (Some(tag), _) => div().child(
-                    Select::new("discovery-tag", tag)
-                        .label("Thể loại")
-                        .size(ControlSize::Large),
+                    div()
+                        .child(CopyText::caption("Thể loại"))
+                        .child(Select::new(tag).with_size(px(48.))),
                 ),
                 (_, Some(error)) => div()
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(Text::muted(error.text()))
+                    .child(CopyText::muted(error.text()))
                     .child(self.action(
                         "retry-filter-tags",
                         "Tải lại thể loại",
-                        |this, _, cx| this.load_filter_tags(cx),
+                        |this, window, cx| this.load_filter_tags(window, cx),
                         cx,
                     )),
-                _ => div().child(Text::muted("Đang tải thể loại…")),
+                _ => div().child(CopyText::muted("Đang tải thể loại…")),
             };
-            filters = filters
-                .child(row(sort, status))
-                .child(row(div().child(view.year.clone()), tags));
+            filters = filters.child(row(sort, status)).child(row(
+                field("Năm phát hành", Input::new(&view.year)).when(view.year_error, |d| {
+                    d.child(
+                        CopyText::body("Nhập năm phát hành gồm 4 chữ số.")
+                            .text_color(cx.theme().danger),
+                    )
+                }),
+                tags,
+            ));
         }
         let toggle_label = if view.show_filters {
             "Thu gọn bộ lọc"
@@ -329,15 +383,15 @@ impl Reader {
                 .child(
                     Button::new("discovery-apply")
                         .label("Tìm kiếm")
-                        .variant(ButtonVariant::Primary)
-                        .size(ControlSize::Large)
+                        .primary()
+                        .with_size(px(48.))
                         .on_click(cx.listener(|this, _, _, cx| this.apply_discovery(cx))),
                 )
                 .child(
                     self.action(
                         "discovery-toggle",
                         toggle_label,
-                        |this, _, cx| {
+                        |this, window, cx| {
                             let Some(Screen::Discovery(view)) =
                                 this.stack.last_mut().map(|entry| &mut entry.screen)
                             else {
@@ -346,13 +400,13 @@ impl Reader {
                             view.show_filters = !view.show_filters;
                             if view.show_filters && view.tag.is_none() && view.tags_error.is_none()
                             {
-                                this.load_filter_tags(cx);
+                                this.load_filter_tags(window, cx);
                             }
                             cx.notify();
                         },
                         cx,
                     )
-                    .size(ControlSize::Large),
+                    .with_size(px(48.)),
                 )
                 .when(view.show_filters, |d| {
                     d.child(
@@ -362,7 +416,7 @@ impl Reader {
                             |this, window, cx| this.clear_discovery(window, cx),
                             cx,
                         )
-                        .size(ControlSize::Large),
+                        .with_size(px(48.)),
                     )
                 }),
         );
@@ -380,10 +434,9 @@ impl Reader {
         {
             summary.push((*title).into());
         }
-        if let Some(tag) = &view.tag {
+        if view.tag.is_some() {
             summary.extend(query.tags.iter().filter_map(|slug| {
-                tag.read(cx)
-                    .items()
+                view.tag_names
                     .iter()
                     .find(|item| item.value.as_ref() == slug)
                     .map(|item| item.label.to_string())
@@ -394,26 +447,22 @@ impl Reader {
             .flex_col()
             .gap_4()
             .child(Heading::h1(view.destination.title()))
-            .child(filters.bg(colors.surface).rounded_lg().p_3())
+            .child(filters.bg(colors.muted).rounded_lg().p_3())
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap_1()
                     .child(Heading::h2("Danh sách truyện"))
-                    .child(Text::caption(summary.join(" · "))),
+                    .child(CopyText::caption(summary.join(" · "))),
             )
             .child(self.catalog_view(&view.list, true, width, cx))
     }
 
-    pub(super) fn open_tags(&mut self, cx: &mut Context<Self>) {
-        let keyword = cx.new(|cx| {
-            TextField::new("tag-keyword", cx)
-                .label("Tên thể loại")
-                .placeholder("Nhập tên thể loại")
-        });
-        let submit = cx.subscribe(&keyword, |this, _, event: &TextFieldEvent, cx| {
-            if matches!(event, TextFieldEvent::Submit) {
+    pub(super) fn open_tags(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let keyword = cx.new(|cx| InputState::new(window, cx).placeholder("Nhập tên thể loại"));
+        let submit = cx.subscribe(&keyword, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
                 this.load_tags(cx);
             }
         });
@@ -440,7 +489,7 @@ impl Reader {
         let keyword: String = view
             .keyword
             .read(cx)
-            .text()
+            .value()
             .trim()
             .chars()
             .take(120)
@@ -480,7 +529,7 @@ impl Reader {
             .flex_col()
             .gap_4()
             .child(Heading::h1("Thể loại"))
-            .child(view.keyword.clone())
+            .child(field("Tên thể loại", Input::new(&view.keyword)))
             .child(
                 div()
                     .flex()
@@ -489,8 +538,8 @@ impl Reader {
                     .child(
                         Button::new("tags-submit")
                             .label("Tìm thể loại")
-                            .variant(ButtonVariant::Primary)
-                            .size(ControlSize::Large)
+                            .primary()
+                            .with_size(px(48.))
                             .on_click(cx.listener(|this, _, _, cx| this.load_tags(cx))),
                     )
                     .child(
@@ -514,14 +563,17 @@ impl Reader {
                             },
                             cx,
                         )
-                        .size(ControlSize::Large),
+                        .with_size(px(48.)),
                     ),
             );
         if !view.submitted.is_empty() {
-            body = body.child(Text::caption(format!("Kết quả cho “{}”", view.submitted)));
+            body = body.child(CopyText::caption(format!(
+                "Kết quả cho “{}”",
+                view.submitted
+            )));
         }
         match &view.rows {
-            None => body.child(Text::muted("Đang tải thể loại…")),
+            None => body.child(CopyText::muted("Đang tải thể loại…")),
             Some(Err(error)) => body
                 .child(self.status("Không tải được thể loại", error.text()))
                 .child(self.action(
@@ -548,8 +600,7 @@ impl Reader {
                         let slug = tag.slug.clone();
                         let name = tag.name.clone();
                         Button::new(SharedString::from(format!("directory-{slug}")))
-                            .size(ControlSize::Large)
-                            .variant(ButtonVariant::Outline)
+                            .with_size(px(48.))
                             .accessibility_label(format!("{}, {} truyện", tag.name, tag.count()))
                             .child(
                                 div()
@@ -560,11 +611,11 @@ impl Reader {
                                     .items_center()
                                     .justify_between()
                                     .gap_2()
-                                    .child(div().min_w_0().child(Text::body(tag.name.clone())))
+                                    .child(div().min_w_0().child(CopyText::body(tag.name.clone())))
                                     .child(
                                         div()
                                             .flex_none()
-                                            .child(Text::caption(tag.count().to_string())),
+                                            .child(CopyText::caption(tag.count().to_string())),
                                     ),
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {

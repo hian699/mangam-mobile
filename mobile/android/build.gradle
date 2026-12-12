@@ -1,0 +1,47 @@
+plugins {
+    id 'com.android.application' version '9.3.1'
+}
+
+android {
+    namespace = 'online.hientruyen.reader'
+    compileSdk = 35
+    ndkVersion = '27.1.12297006'
+
+    defaultConfig {
+        applicationId = 'online.hientruyen.reader'
+        minSdk = 28
+        targetSdk = 35
+        versionCode = 1
+        versionName = '0.1.0'
+    }
+
+    sourceSets {
+        main {
+            // Stage only the IME bridge from the upstream backend.
+            java.srcDir layout.buildDirectory.dir('generated/gpui/java').get().asFile
+            jniLibs.srcDir layout.buildDirectory.dir('generated/gpui/jniLibs').get().asFile
+        }
+    }
+}
+
+def prepareInputBridge = tasks.register('prepareInputBridge', Copy) {
+    from('../../target/gpui-kit-mobile-upstream/example/android/gradle/app/src/main/java') {
+        include 'dev/gpui/mobile/GpuiInputActivity.java'
+    }
+    into layout.buildDirectory.dir('generated/gpui/java')
+}
+
+def readerLibraries = layout.buildDirectory.dir('generated/gpui/jniLibs')
+
+tasks.named('preBuild').configure {
+    dependsOn prepareInputBridge
+    doFirst {
+        def libraries = fileTree(readerLibraries.get().asFile) {
+            include 'arm64-v8a/libmangam_mobile.so'
+            include 'x86_64/libmangam_mobile.so'
+        }
+        if (libraries.empty) {
+            throw new GradleException('Build the Rust app with cargo ndk before assembling the APK; see ../README.md.')
+        }
+    }
+}

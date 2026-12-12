@@ -1,0 +1,225 @@
+diff --git a/src/android/jni.rs b/src/android/jni.rs
+index c72bf2f..e695daf 100644
+--- a/src/android/jni.rs
++++ b/src/android/jni.rs
+@@ -87,6 +87,40 @@ static INIT_WINDOW_PENDING: AtomicBool = AtomicBool::new(false);
+ static WINDOW_RESIZED_PENDING: AtomicBool = AtomicBool::new(false);
+ static CONFIG_CHANGED_PENDING: AtomicBool = AtomicBool::new(false);
+ 
++static SYSTEM_INSETS: Mutex<Option<[i32; 4]>> = Mutex::new(None);
++static INSETS_PENDING: AtomicBool = AtomicBool::new(false);
++static INSETS_WAKER: OnceLock<android_activity::AndroidAppWaker> = OnceLock::new();
++
++#[unsafe(no_mangle)]
++pub extern "C" fn Java_dev_gpui_mobile_GpuiInputActivity_nativeSystemInsets(
++    _env: *mut c_void,
++    _class: *mut c_void,
++    left: i32,
++    top: i32,
++    right: i32,
++    bottom: i32,
++) {
++    let insets = [left, top, right, bottom];
++    let mut current = SYSTEM_INSETS.lock().unwrap();
++    if *current != Some(insets) {
++        *current = Some(insets);
++        INSETS_PENDING.store(true, Ordering::Release);
++        if let Some(waker) = INSETS_WAKER.get() {
++            waker.wake();
++        }
++    }
++}
++
++fn apply_system_insets(app: &AndroidApp, window: &super::window::AndroidWindow) {
++    let insets = *SYSTEM_INSETS.lock().unwrap();
++    if let Some([left, top, right, bottom]) = insets {
++        window.update_system_insets(left, top, right, bottom);
++    } else {
++        let cr = app.content_rect();
++        window.update_safe_area_from_content_rect(cr.left, cr.top, cr.right, cr.bottom);
++    }
++}
++
+ use android_activity::{AndroidApp, MainEvent, PollEvent};
+ 
+ use super::platform::{AndroidPlatform, SharedPlatform};
+@@ -982,10 +1016,7 @@ pub fn run_event_loop(app: &AndroidApp) {
+                         // Trigger GPUI resize so layout adapts to new dimensions.
+                         existing.handle_resize();
+ 
+-                        let cr = app.content_rect();
+-                        existing.update_safe_area_from_content_rect(
+-                            cr.left, cr.top, cr.right, cr.bottom,
+-                        );
++                        apply_system_insets(app, &existing);
+ 
+                         INIT_WINDOW_DONE.store(true, Ordering::Relaxed);
+                     } else {
+@@ -997,10 +1028,7 @@ pub fn run_event_loop(app: &AndroidApp) {
+                                     scale_factor
+                                 );
+ 
+-                                let cr = app.content_rect();
+-                                win.update_safe_area_from_content_rect(
+-                                    cr.left, cr.top, cr.right, cr.bottom,
+-                                );
++                                apply_system_insets(app, &win);
+                             }
+                             Err(e) => {
+                                 log::error!("failed to open window: {e:#}");
+@@ -1014,13 +1042,14 @@ pub fn run_event_loop(app: &AndroidApp) {
+         }
+ 
+         // 3. WindowResized
+-        if WINDOW_RESIZED_PENDING.swap(false, Ordering::Relaxed) {
+-            log::debug!("deferred: WindowResized");
++        if WINDOW_RESIZED_PENDING.swap(false, Ordering::Relaxed)
++            | INSETS_PENDING.swap(false, Ordering::Acquire)
++        {
++            log::debug!("deferred: WindowResized or system insets changed");
+             if let Some(platform) = PLATFORM.get() {
+                 if let Some(win) = platform.primary_window() {
+                     win.handle_resize();
+-                    let cr = app.content_rect();
+-                    win.update_safe_area_from_content_rect(cr.left, cr.top, cr.right, cr.bottom);
++                    apply_system_insets(app, &win);
+                 }
+             }
+         }
+@@ -1357,6 +1386,7 @@ pub fn install_panic_hook() {
+ /// can register callbacks (e.g. `set_on_init_window`) before entering
+ /// the event loop.
+ pub fn init_platform(app: &AndroidApp) -> &'static Arc<AndroidPlatform> {
++    let _ = INSETS_WAKER.set(app.create_waker());
+     let _ = ANDROID_APP.set(app.clone());
+     log::info!("init_platform: stored AndroidApp");
+ 
+diff --git a/src/android/window.rs b/src/android/window.rs
+index 5d9a23b..028f1df 100644
+--- a/src/android/window.rs
++++ b/src/android/window.rs
+@@ -297,7 +297,7 @@ impl From<WindowAppearance> for gpui::WindowAppearance {
+ /// These represent the areas of the screen occupied by system UI elements
+ /// (status bar, navigation bar, camera notch, etc.) that the app content
+ /// should avoid drawing into — or at least pad/account for.
+-#[derive(Debug, Clone, Copy, Default)]
++#[derive(Debug, Clone, Copy, Default, PartialEq)]
+ pub struct SafeAreaInsets {
+     /// Top inset in device pixels (status bar / camera notch).
+     pub top: f32,
+@@ -1105,21 +1105,31 @@ impl AndroidWindow {
+         content_right: i32,
+         content_bottom: i32,
+     ) {
+-        let mut state = self.state.lock();
+-        let insets = SafeAreaInsets {
+-            top: content_top as f32,
+-            bottom: (state.height - content_bottom).max(0) as f32,
+-            left: content_left as f32,
+-            right: (state.width - content_right).max(0) as f32,
++        let (width, height) = {
++            let state = self.state.lock();
++            (state.width, state.height)
+         };
+-        log::info!(
+-            "safe_area_insets updated: top={:.0} bottom={:.0} left={:.0} right={:.0} (physical px)",
+-            insets.top,
+-            insets.bottom,
+-            insets.left,
+-            insets.right,
++        self.update_system_insets(
++            content_left, content_top, width - content_right, height - content_bottom,
+         );
+-        state.safe_area_insets = insets;
++    }
++
++    /// Publish physical edge distances and refresh GPUI even when the window size is unchanged.
++    pub fn update_system_insets(&self, left: i32, top: i32, right: i32, bottom: i32) {
++        let insets = SafeAreaInsets {
++            top: top.max(0) as f32,
++            bottom: bottom.max(0) as f32,
++            left: left.max(0) as f32,
++            right: right.max(0) as f32,
++        };
++        {
++            let mut state = self.state.lock();
++            if state.safe_area_insets == insets {
++                return;
++            }
++            state.safe_area_insets = insets;
++        }
++        self.notify_resize();
+     }
+ 
+     // ── state queries ─────────────────────────────────────────────────────────
+@@ -1542,6 +1552,19 @@ impl PlatformWindow for AndroidPlatformWindow {
+         self.window.scale_factor()
+     }
+ 
++    fn insets(&self) -> gpui::WindowInsets {
++        let safe = self.window.safe_area_insets_logical();
++        gpui::WindowInsets {
++            safe_area: gpui::Edges {
++                top: gpui::px(safe.top),
++                bottom: gpui::px(safe.bottom),
++                left: gpui::px(safe.left),
++                right: gpui::px(safe.right),
++            },
++            ..Default::default()
++        }
++    }
++
+     fn appearance(&self) -> gpui::WindowAppearance {
+         self.window.appearance().into()
+     }
+diff --git a/example/android/gradle/app/src/main/java/dev/gpui/mobile/GpuiInputActivity.java b/example/android/gradle/app/src/main/java/dev/gpui/mobile/GpuiInputActivity.java
+index ac45129..0e87e5d 100644
+--- a/example/android/gradle/app/src/main/java/dev/gpui/mobile/GpuiInputActivity.java
++++ b/example/android/gradle/app/src/main/java/dev/gpui/mobile/GpuiInputActivity.java
+@@ -2,7 +2,11 @@ package dev.gpui.mobile;
+ 
+ import android.app.NativeActivity;
+ import android.content.pm.PackageManager;
++import android.graphics.Insets;
++import android.os.Build;
+ import android.os.Bundle;
++import android.view.View;
++import android.view.WindowInsets;
+ import android.text.Editable;
+ import android.text.InputType;
+ import android.text.Selection;
+@@ -30,8 +34,34 @@ public class GpuiInputActivity extends NativeActivity {
+             throw new IllegalStateException(error);
+         }
+         super.onCreate(state);
++        View decor = getWindow().getDecorView();
++        if (Build.VERSION.SDK_INT >= 30) {
++            getWindow().setDecorFitsSystemWindows(false);
++        } else {
++            decor.setSystemUiVisibility(decor.getSystemUiVisibility()
++                    | View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
++                    | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
++        }
++        decor.setOnApplyWindowInsetsListener((view, insets) -> {
++            if (Build.VERSION.SDK_INT >= 30) {
++                Insets bars = insets.getInsets(WindowInsets.Type.systemBars()
++                        | WindowInsets.Type.displayCutout());
++                nativeSystemInsets(bars.left, bars.top, bars.right, bars.bottom);
++            } else {
++                android.view.DisplayCutout cutout = insets.getDisplayCutout();
++                nativeSystemInsets(
++                        Math.max(insets.getStableInsetLeft(), cutout == null ? 0 : cutout.getSafeInsetLeft()),
++                        Math.max(insets.getStableInsetTop(), cutout == null ? 0 : cutout.getSafeInsetTop()),
++                        Math.max(insets.getStableInsetRight(), cutout == null ? 0 : cutout.getSafeInsetRight()),
++                        Math.max(insets.getStableInsetBottom(), cutout == null ? 0 : cutout.getSafeInsetBottom()));
++            }
++            return view.onApplyWindowInsets(insets);
++        });
++        decor.requestApplyInsets();
+     }
+ 
++    private static native void nativeSystemInsets(int left, int top, int right, int bottom);
++
+     public void gpuiShowKeyboard(int keyboardType, long session) {
+         runOnUiThread(() -> {
+             if (input == null) {

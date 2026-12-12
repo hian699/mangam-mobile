@@ -36,10 +36,111 @@ impl Failure {
 
 type Result<T> = std::result::Result<T, Failure>;
 
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Account {
+    pub username: String,
+    pub display_name: Option<String>,
+    pub must_change_password: bool,
+}
+#[derive(Deserialize)]
+struct Session {
+    user: Account,
+}
+#[derive(Deserialize)]
+struct FollowState {
+    following: bool,
+}
+
+#[derive(Clone, Copy)]
+pub enum Library {
+    Following,
+    History,
+}
+impl Library {
+    pub fn path(self) -> &'static str {
+        match self {
+            Self::Following => "follow",
+            Self::History => "history",
+        }
+    }
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Following => "Đang theo dõi",
+            Self::History => "Lịch sử đọc",
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct LibraryRow {
+    pub manga: Manga,
+    pub chapter: Option<HistoryChapter>,
+    pub last_page: Option<usize>,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct HistoryChapter {
+    pub id: String,
+    pub chapter_number: f64,
+    pub is_oneshot: bool,
+    pub title: Option<String>,
+}
+impl From<HistoryChapter> for Chapter {
+    fn from(c: HistoryChapter) -> Self {
+        Self {
+            id: c.id,
+            chapter_number: c.chapter_number,
+            is_oneshot: c.is_oneshot,
+            title: c.title,
+            groups: vec![],
+            image_count: 0,
+        }
+    }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContinueReading {
+    pub chapter_id: String,
+    pub chapter_number: f64,
+    #[serde(default)]
+    pub is_oneshot: bool,
+    pub last_page: usize,
+}
+
+impl ContinueReading {
+    pub fn chapter(&self) -> Chapter {
+        HistoryChapter {
+            id: self.chapter_id.clone(),
+            chapter_number: self.chapter_number,
+            is_oneshot: self.is_oneshot,
+            title: None,
+        }
+        .into()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Inbox {
+    pub items: Vec<Notification>,
+    pub next_cursor: Option<String>,
+}
+#[derive(Deserialize)]
+pub struct Notification {
+    pub id: String,
+    pub title: String,
+    pub body: String,
+    pub is_read: bool,
+    pub is_global: bool,
+}
+
 #[derive(Clone)]
 pub struct Gateway {
     origin: Url,
     agent: ureq::Agent,
+    media: ureq::Agent,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -136,6 +237,40 @@ impl CatalogTag {
     pub fn count(&self) -> usize {
         self.count.as_ref().map_or(0, |count| count.manga_tags)
     }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct DirectoryItem {
+    pub id: String,
+    pub label: String,
+    pub href: String,
+    #[serde(default)]
+    pub count: usize,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct CreatorAlias {
+    pub value: String,
+}
+
+#[derive(Deserialize)]
+pub struct CreatorManga {
+    #[serde(flatten)]
+    pub manga: Manga,
+    pub release_year: Option<u32>,
+    pub latest_chapter: Option<CreatorLatestChapter>,
+}
+
+#[derive(Deserialize)]
+pub struct CreatorLatestChapter {
+    pub chapter_number: f64,
+}
+
+#[derive(Deserialize)]
+pub struct CreatorProfile {
+    pub name: String,
+    pub aliases: Vec<CreatorAlias>,
+    pub mangas: Vec<CreatorManga>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -372,9 +507,12 @@ pub struct PageInfo {
     pub page_number: usize,
     pub real_page_number: Option<usize>,
     pub kind: PageKind,
+    pub virtual_id: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum PageKind {
     Image,
@@ -391,8 +529,26 @@ impl PageInfo {
         }
     }
 
-    pub fn real_number(&self) -> usize {
+    fn real_number(&self) -> usize {
         self.real_page_number.unwrap_or(self.page_number)
+    }
+
+    pub fn progress_page(&self) -> Option<usize> {
+        (self.kind == PageKind::Image && self.real_number() > 0).then(|| self.real_number())
+    }
+
+    pub fn same_slot(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && match (&self.virtual_id, &other.virtual_id) {
+                (Some(a), Some(b)) => a == b,
+                (None, None) => self.page_number == other.page_number,
+                _ => false,
+            }
+    }
+
+    pub fn aspect(&self) -> Option<f32> {
+        let (w, h) = (self.width?, self.height?);
+        (w > 0 && h > 0 && w <= 8192 && h <= 24000).then(|| h as f32 / w as f32)
     }
 }
 
@@ -425,12 +581,23 @@ impl Gateway {
         }
         let agent = ureq::Agent::config_builder()
             .https_only(true)
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(20)))
+            .build()
+            .into();
+        let media = ureq::Agent::config_builder()
+            .https_only(true)
             .max_redirects(3)
             .http_status_as_error(false)
             .timeout_global(Some(Duration::from_secs(20)))
             .build()
             .into();
-        Ok(Self { origin, agent })
+        Ok(Self {
+            origin,
+            agent,
+            media,
+        })
     }
 
     fn endpoint(&self, segments: &[&str], query: &[(&str, &str)]) -> Result<Url> {
@@ -453,6 +620,12 @@ impl Gateway {
             .header("Accept", "application/json")
             .call()
             .map_err(|_| Failure::Network)?;
+        Self::read_json(&mut response)
+    }
+
+    fn read_json<T: DeserializeOwned>(
+        response: &mut ureq::http::Response<ureq::Body>,
+    ) -> Result<T> {
         let status = response.status().as_u16();
         let json: serde_json::Value = response
             .body_mut()
@@ -463,6 +636,138 @@ impl Gateway {
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
         decode(status, json)
+    }
+
+    fn write<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        path: &[&str],
+        body: serde_json::Value,
+    ) -> Result<T> {
+        let url = self.endpoint(path, &[])?;
+        let mut request = ureq::http::Request::builder()
+            .method(method)
+            .uri(url.as_str())
+            .header("Accept", "application/json")
+            .header("Origin", self.origin.origin().ascii_serialization());
+        let bytes = if body.is_null() {
+            Vec::new()
+        } else {
+            request = request.header("Content-Type", "application/json");
+            serde_json::to_vec(&body).map_err(|_| Failure::Invalid)?
+        };
+        let mut response = self
+            .agent
+            .run(request.body(bytes).map_err(|_| Failure::Invalid)?)
+            .map_err(|_| Failure::Network)?;
+        Self::read_json(&mut response)
+    }
+
+    pub fn login(&self, identifier: &str, password: &str) -> Result<Account> {
+        let _: serde_json::Value = self.write(
+            "POST",
+            &["v1", "auth", "login"],
+            serde_json::json!({"identifier":identifier,"password":password}),
+        )?;
+        let data: Data<Option<Session>> = self.get(&["v1", "auth", "session"], &[])?;
+        data.data.map(|session| session.user).ok_or(Failure::SignIn)
+    }
+
+    pub fn logout(&self) -> Result<()> {
+        let result: Result<serde_json::Value> =
+            self.write("POST", &["v1", "auth", "logout"], serde_json::Value::Null);
+        match result {
+            Ok(_) | Err(Failure::SignIn) => {
+                self.agent.cookie_jar_lock().clear();
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn library(
+        &self,
+        kind: Library,
+        offset: usize,
+    ) -> Result<(Vec<LibraryRow>, Option<usize>)> {
+        let result: Listing<LibraryRow> = self.get(
+            &["v1", kind.path()],
+            &[("limit", "30"), ("offset", &offset.to_string())],
+        )?;
+        let next = result.next(offset);
+        Ok((result.data, next))
+    }
+
+    pub fn notifications(&self, cursor: Option<&str>) -> Result<Inbox> {
+        let cursor = cursor.map(|value| [("cursor", value)]);
+        let result: Data<Inbox> = self.get(
+            &["v1", "notifications"],
+            cursor.as_ref().map_or(&[], |xs| xs.as_slice()),
+        )?;
+        Ok(result.data)
+    }
+
+    pub fn read_notification(&self, id: &str) -> Result<()> {
+        self.write::<serde_json::Value>(
+            "PATCH",
+            &["v1", "notifications", id],
+            serde_json::Value::Null,
+        )
+        .map(|_| ())
+    }
+
+    pub fn follow(&self, slug: &str, desired: Option<bool>) -> Result<bool> {
+        let path = ["v1", "manga", slug, "follow"];
+        let result: Data<FollowState> = match desired {
+            Some(follow) => self.write(
+                if follow { "POST" } else { "DELETE" },
+                &path,
+                serde_json::Value::Null,
+            )?,
+            None => self.get(&path, &[])?,
+        };
+        Ok(result.data.following)
+    }
+
+    pub fn continue_reading(&self, manga: &str) -> Result<Option<ContinueReading>> {
+        let result: Data<Option<ContinueReading>> = self.get(&["v1", "history", manga], &[])?;
+        Ok(result.data)
+    }
+
+    pub fn save_progress(&self, manga: &str, chapter: &str, page: usize) -> Result<()> {
+        self.write::<serde_json::Value>(
+            "PUT",
+            &["v1", "history", manga],
+            serde_json::json!({"chapterId": chapter, "lastPage": page}),
+        )
+        .map(|_| ())
+    }
+
+    pub fn human_handoff(&self) -> Result<(Url, String)> {
+        use sha2::{Digest, Sha256};
+        let mut random = [0u8; 32];
+        getrandom::fill(&mut random).map_err(|_| Failure::Invalid)?;
+        let verifier: String = random.iter().map(|b| format!("{b:02x}")).collect();
+        let challenge: String = Sha256::digest(verifier.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        Ok((
+            self.endpoint(&["verify-human"], &[("mobile", &challenge)])?,
+            verifier,
+        ))
+    }
+    pub fn verify_human(&self, code: &str, verifier: &str) -> Result<()> {
+        self.write::<serde_json::Value>(
+            "POST",
+            &["v1", "turnstile", "mobile", "exchange"],
+            serde_json::json!({"code":code,"verifier":verifier}),
+        )
+        .map(|_| ())
+    }
+
+    pub fn site(&self, path: &[&str]) -> Result<Url> {
+        self.endpoint(path, &[])
     }
 
     pub fn catalog(
@@ -483,6 +788,27 @@ impl Gateway {
     pub fn tags(&self, query: &str) -> Result<Vec<CatalogTag>> {
         self.get::<Data<Vec<CatalogTag>>>(&["v1", "tags"], &[("limit", "200"), ("q", query)])
             .map(|page| page.data)
+    }
+
+    pub fn creator_catalog(&self, artist: bool) -> Result<Vec<DirectoryItem>> {
+        let path = if artist {
+            ["v1", "artists", "catalog"]
+        } else {
+            ["v1", "authors", "catalog"]
+        };
+        self.get::<Data<Vec<DirectoryItem>>>(&path, &[])
+            .map(|response| response.data)
+    }
+
+    pub fn group_catalog(&self) -> Result<Vec<DirectoryItem>> {
+        self.get::<Data<Vec<DirectoryItem>>>(&["v1", "groups", "catalog"], &[])
+            .map(|response| response.data)
+    }
+
+    pub fn creator_profile(&self, artist: bool, slug: &str) -> Result<CreatorProfile> {
+        let role = if artist { "artists" } else { "authors" };
+        self.get::<Data<CreatorProfile>>(&["v1", role, slug], &[])
+            .map(|response| response.data)
     }
 
     pub fn groups(&self, index: usize) -> Result<(Vec<PublicGroup>, Option<usize>)> {
@@ -589,6 +915,19 @@ impl Gateway {
         self.get::<Item>(&["v1", "manga", id], &[]).map(|v| v.data)
     }
 
+    pub fn first_chapter(&self, id: &str) -> Result<Option<Chapter>> {
+        let result: Listing<Chapter> = self.get(
+            &["v1", "manga", id, "chapters"],
+            &[
+                ("sort", "chapter_number"),
+                ("order", "asc"),
+                ("has_images", "true"),
+                ("limit", "1"),
+            ],
+        )?;
+        Ok(result.data.into_iter().next())
+    }
+
     pub fn chapters(&self, id: &str, offset: usize) -> Result<(Vec<Chapter>, Option<usize>)> {
         let result: Listing<Chapter> = self.get(
             &["v1", "manga", id, "chapters"],
@@ -617,7 +956,7 @@ impl Gateway {
     pub fn image(&self, source: &str, is_protected: bool) -> Result<Vec<u8>> {
         let url = media_url(&self.origin, source, is_protected)?;
         let mut response = self
-            .agent
+            .media
             .get(url.as_str())
             .header(
                 "Accept",
@@ -715,6 +1054,39 @@ mod tests {
             !decode::<Access>(200, json!({"ok":true,"canAccess":false}))
                 .unwrap()
                 .can_access
+        );
+    }
+
+    #[test]
+    fn creator_catalog_and_profile_decode_gateway_envelopes() {
+        let catalog: Data<Vec<DirectoryItem>> = decode(
+            200,
+            json!({"ok":true,"data":[{
+                "id":"creator-1", "label":"Đan", "href":"/artist/dan", "count":1
+            }]}),
+        )
+        .unwrap();
+        assert_eq!(
+            (catalog.data[0].href.as_str(), catalog.data[0].count),
+            ("/artist/dan", 1)
+        );
+        let profile: Data<CreatorProfile> = decode(
+            200,
+            json!({"ok":true,"data":{
+                "id":"creator-1", "name":"Đan", "slug":"dan", "aliases":[{"value":"Đan Vũ"}],
+                "mangas":[{"id":"m1", "slug":null, "title":"Mùa thu", "cover_url":null,
+                    "release_year":2024, "latest_chapter":{"chapter_number":12.5}}]
+            }}),
+        )
+        .unwrap();
+        assert_eq!(profile.data.aliases[0].value, "Đan Vũ");
+        let work = &profile.data.mangas[0];
+        assert_eq!(work.manga.key(), "m1");
+        assert_eq!(work.release_year, Some(2024));
+        assert_eq!(work.latest_chapter.as_ref().unwrap().chapter_number, 12.5);
+        assert_eq!(
+            decode::<Data<CreatorProfile>>(404, json!({"ok":false,"error":"not_found"})).err(),
+            Some(Failure::Missing)
         );
     }
 

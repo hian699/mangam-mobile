@@ -1,0 +1,124 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 29d68a2..cea5855 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -50,7 +50,7 @@ microphone = []
+ media_session = []
+ # Render GPUI windows into images (`gpui_mobile::offscreen`). Needs the vendored
+ # `gpui-pre-wgpu` (see `[patch.crates-io]`), which exposes its headless renderer.
+-offscreen = ["gpui_wgpu/offscreen", "dep:image"]
++offscreen = ["dep:image"]
+ 
+ [lib]
+ name = "gpui_mobile"
+@@ -68,7 +68,7 @@ raw-window-handle = "0.6"
+ image        = { version = "0.25", default-features = false, optional = true }
+ 
+ # ── GPUI core crate (provides Platform trait, event types, geometry, etc.) ───
+-gpui = { package = "gpui-pre", version = "=0.3.10", default-features = false }
++gpui = { package = "gpui-pre", version = "=0.3.16", default-features = false }
+ 
+ # ── iOS ──────────────────────────────────────────────────────────────────────
+ 
+@@ -91,7 +91,7 @@ block2              = "0.6"
+ libc = "=0.2.189"
+ 
+ # wgpu renderer (Metal backend on iOS/Android)
+-gpui_wgpu = { package = "gpui-pre-wgpu", version = "=0.3.10", features = ["font-kit"] }
++gpui_wgpu = { package = "gpui-pre-wgpu", version = "=0.3.16", features = ["font-kit"] }
+ wgpu = "30.0.1"
+ 
+ # Text / font stack
+@@ -122,10 +122,10 @@ android_logger = "0.15"
+ 
+ # wgpu renderer (Vulkan backend on Android)
+ # Android uses Cosmic Text and system fonts; font-kit pulls in desktop Fontconfig.
+-gpui_wgpu = { package = "gpui-pre-wgpu", version = "=0.3.10" }
++gpui_wgpu = { package = "gpui-pre-wgpu", version = "=0.3.16" }
+ 
+-# TalkBack: exposes GPUI's AccessKit tree (accesskit 0.24, as gpui-pre).
+-accesskit_android = "0.7.5"
++# Share the AccessKit 0.25 types used by GPUI 0.3.16.
++accesskit_android = "=0.9.1"
+ 
+ # rustc-hash is required by the PlatformKeyboardMapper trait signature
+ rustc-hash = "2"
+@@ -134,7 +134,7 @@ uuid       = { version = "1", features = ["v5"] }
+ # ── dev ──────────────────────────────────────────────────────────────────────
+ 
+ [dev-dependencies]
+-gpui = { package = "gpui-pre", version = "=0.3.10", default-features = false, features = ["test-support"] }
++gpui = { package = "gpui-pre", version = "=0.3.16", default-features = false, features = ["test-support"] }
+ 
+ # ── profiles ─────────────────────────────────────────────────────────────────
+ 
+diff --git a/src/android/platform.rs b/src/android/platform.rs
+index 7c93b06..05a3312 100644
+--- a/src/android/platform.rs
++++ b/src/android/platform.rs
+@@ -1066,7 +1066,10 @@ impl AndroidPlatform {
+     ///
+     /// Useful in headless tests where there is no real ALooper.
+     pub fn flush_main_thread_tasks(&self) {
+-        self.state.lock().dispatcher.flush_main_thread_tasks();
++        // Opening a GPUI window is asynchronous. Its queued task can call
++        // back into this platform, so never run it while holding state.
++        let dispatcher = self.foreground_executor();
++        dispatcher.flush_main_thread_tasks();
+     }
+ }
+ 
+diff --git a/src/android/window.rs b/src/android/window.rs
+index b602f37..5d9a23b 100644
+--- a/src/android/window.rs
++++ b/src/android/window.rs
+@@ -1337,7 +1337,7 @@ impl AndroidWindow {
+         config: WgpuSurfaceConfig,
+         backends: wgpu::Backends,
+     ) -> std::result::Result<WgpuRenderer, FreshRendererError> {
+-        let context = Self::create_context(raw, backends).map_err(|error| FreshRendererError {
++        let context = Self::create_context(raw, &config, backends).map_err(|error| FreshRendererError {
+             backend: wgpu::Backend::Noop,
+             error,
+         })?;
+@@ -1382,11 +1382,14 @@ impl AndroidWindow {
+     /// A `WgpuContext` restricted to `backends`, probed against `raw`.
+     fn create_context(
+         raw: &RawAndroidWindow,
++        config: &WgpuSurfaceConfig,
+         backends: wgpu::Backends,
+     ) -> Result<gpui_wgpu::WgpuContext> {
+         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+             backends,
+-            flags: wgpu::InstanceFlags::default(),
++            // MuMu's Vulkan driver can crash in vkSetDebugUtilsObjectNameEXT.
++            // Keep validation enabled; only omit the optional GPU debug labels.
++            flags: wgpu::InstanceFlags::default() - wgpu::InstanceFlags::DEBUG,
+             backend_options: wgpu::BackendOptions::default(),
+             memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
+             display: Some(Box::new(raw.clone())),
+@@ -1402,7 +1405,7 @@ impl AndroidWindow {
+         // releases the window before the renderer creates its own surface.
+         let surface = unsafe { instance.create_surface_unsafe(target) }
+             .context("failed to create a probe surface")?;
+-        gpui_wgpu::WgpuContext::new(instance, &surface, None)
++        gpui_wgpu::WgpuContext::new(instance, &surface, config, None)
+     }
+ }
+ 
+@@ -2163,6 +2166,15 @@ impl PlatformAtlas for FallbackAtlas {
+     fn remove(&self, key: &AtlasKey) {
+         self.state.lock().tiles.remove(key);
+     }
++
++    fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
++        self.state.lock().tiles.retain(|key, _| !predicate(key));
++    }
++
++    fn texture_bytes(&self, _: gpui::AtlasTextureId) -> usize {
++        // This fallback stores only tile metadata, not GPU textures.
++        0
++    }
+ }
+ 
+ // ── WindowList helper ─────────────────────────────────────────────────────────

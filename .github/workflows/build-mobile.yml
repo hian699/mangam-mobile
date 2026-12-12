@@ -17,7 +17,7 @@ defaults:
 
 env:
   RUST_VERSION: '1.100.1'
-  PARALLAX_VERSION: '0.8.0'
+  GRADLE_VERSION: '9.8.2'
   CARGO_INCREMENTAL: '0'
 
 jobs:
@@ -42,19 +42,24 @@ jobs:
         uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
         with:
           packages: platform-tools platforms;android-35 build-tools;${{ env.BUILD_TOOLS_VERSION }} ndk;${{ env.NDK_VERSION }}
-      - name: Select the NDK for Parallax
+      - name: Select the Android NDK
         run: printf 'ANDROID_NDK_HOME=%s\n' "$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
-      - name: Install Rust and Parallax
+      - name: Install Rust and Android tooling
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal --target aarch64-linux-android,x86_64-linux-android
           rustup override set "$RUST_VERSION"
-          cargo install cargo-parallax --version "=$PARALLAX_VERSION" --locked --features resvg/raster-images
       - name: Build and verify debug APK
         run: |
-          cargo fetch --locked
-          cargo parallax build android --apk
+          bash mobile/prepare-backend.sh
+          cargo install cargo-ndk --version 4.1.2 --locked
+          curl --fail --location --retry 3 "https://services.gradle.org/distributions/gradle-$GRADLE_VERSION-bin.zip" -o "$RUNNER_TEMP/gradle.zip"
+          curl --fail --location --retry 3 "https://services.gradle.org/distributions/gradle-$GRADLE_VERSION-bin.zip.sha256" -o "$RUNNER_TEMP/gradle.sha256"
+          printf '%s  %s\n' "$(<"$RUNNER_TEMP/gradle.sha256")" "$RUNNER_TEMP/gradle.zip" | sha256sum -c
+          unzip -q "$RUNNER_TEMP/gradle.zip" -d "$RUNNER_TEMP"
+          cargo ndk -t arm64-v8a -t x86_64 -P 28 -o mobile/android/build/generated/gpui/jniLibs build --locked --lib
+          "$RUNNER_TEMP/gradle-$GRADLE_VERSION/bin/gradle" -p mobile/android assembleDebug
           git diff --exit-code -- Cargo.lock
-          apk=target/parallax/android/mangam-mobile/build/outputs/apk/debug/mangam-mobile-debug.apk
+          apk=mobile/android/build/outputs/apk/debug/hien-truyen-debug.apk
           "$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION/apksigner" verify "$apk"
           for abi in arm64-v8a x86_64; do
             unzip -l "$apk" "lib/$abi/libmangam_mobile.so"
@@ -63,7 +68,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: hien-truyen-android-debug
-          path: target/parallax/android/mangam-mobile/build/outputs/apk/debug/mangam-mobile-debug.apk
+          path: mobile/android/build/outputs/apk/debug/hien-truyen-debug.apk
           if-no-files-found: error
           compression-level: 0
 
@@ -104,17 +109,16 @@ jobs:
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal --target aarch64-apple-ios
           rustup override set "$RUST_VERSION"
-          cargo install cargo-parallax --version "=$PARALLAX_VERSION" --locked --features resvg/raster-images
-      - name: Build iOS device app and generate Xcode project
+      - name: Build iOS device app
         run: |
-          cargo fetch --locked
-          cargo parallax build ios --release
+          bash mobile/prepare-backend.sh
+          bash mobile/ios/build-app.sh aarch64-apple-ios
           git diff --exit-code -- Cargo.lock
       - name: Zip unsigned device app
         if: ${{ !inputs.sign_ios }}
         run: |
           ditto -c -k --keepParent \
-            target/parallax/ios/mangam-mobile/build/Release-iphoneos/Runner.app \
+            target/mobile-ios/aarch64-apple-ios/HienTruyen.app \
             hien-truyen-ios-unsigned-app.zip
       - name: Upload unsigned device app (not installable)
         if: ${{ !inputs.sign_ios }}

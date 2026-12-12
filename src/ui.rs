@@ -1,25 +1,27 @@
+mod account;
+#[cfg(target_os = "android")]
+pub(crate) use account::set_data_directory;
+mod catalog;
 mod discovery;
 mod groups;
 mod home;
+mod reading;
+use reading::Reading;
 
 use self::{
+    catalog::{Catalog as CreatorCatalog, Profile as CreatorProfile},
     discovery::{Discovery, Tags},
     home::Home,
 };
 use crate::{
-    api::{Chapter, DEFAULT_GATEWAY, Failure, Gateway, Manga, PageInfo, PageKind},
+    api::{Chapter, DEFAULT_GATEWAY, Failure, Gateway, Manga},
     art::{self, Art},
 };
-use parallax::{
-    gpui::{
-        BackGestureEvent, BackGesturePhase, ObjectFit, Role, ScrollHandle, SharedString,
-        Subscription, img, point,
-    },
-    icons::icon,
-    platform::behaviour::device_behaviour,
-    prelude::*,
-    widgets::{AppBar, Heading, Root, Scaffold, Text},
-};
+use gpui_kit::{component::Theme, *};
+use widgets::*;
+#[cfg(target_os = "ios")]
+mod ios_chrome;
+mod widgets;
 use std::collections::{HashMap, VecDeque};
 
 const NAME: &str = "Hiên Truyện";
@@ -29,44 +31,113 @@ const ORIGIN: &str = match option_env!("HIEN_TRUYEN_GATEWAY") {
 };
 const INLAY_LIGHT: u32 = 0xb3915f;
 const INLAY_DARK: u32 = 0x997b50;
+const COVER_JOBS: usize = 4;
 
-pub fn launch(cx: &mut App) {
-    parallax::widgets::init(cx);
+#[derive(Default)]
+struct CoverQueue {
+    priority: VecDeque<String>,
+    normal: VecDeque<String>,
+}
+
+impl CoverQueue {
+    fn promote(&mut self, url: &str) {
+        if let Some(index) = self.normal.iter().position(|queued| queued == url)
+            && let Some(url) = self.normal.remove(index)
+        {
+            self.priority.push_back(url);
+        }
+    }
+
+    fn push(&mut self, url: String, priority: bool) {
+        if priority {
+            &mut self.priority
+        } else {
+            &mut self.normal
+        }
+        .push_back(url);
+    }
+
+    fn next(&mut self, active: usize) -> Option<String> {
+        if active >= COVER_JOBS {
+            return None;
+        }
+        // Keep a slot free for a cover on the current screen.
+        if let Some(url) = self.priority.pop_front() {
+            return Some(url);
+        }
+        if active < COVER_JOBS - 1 {
+            return self.normal.pop_front();
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod cover_queue_tests {
+    use super::{COVER_JOBS, CoverQueue};
+
+    #[test]
+    fn reserves_a_slot_for_foreground_covers_in_request_order() {
+        let mut queue = CoverQueue::default();
+        queue.push("background".into(), false);
+        queue.push("first".into(), false);
+        queue.promote("first");
+        queue.push("second".into(), true);
+
+        assert_eq!(queue.next(COVER_JOBS), None);
+        assert_eq!(queue.next(COVER_JOBS - 1).as_deref(), Some("first"));
+        assert_eq!(queue.next(COVER_JOBS - 1).as_deref(), Some("second"));
+        assert_eq!(queue.next(COVER_JOBS - 1), None);
+        assert_eq!(queue.next(COVER_JOBS - 2).as_deref(), Some("background"));
+        assert_eq!(queue.next(0), None);
+    }
 }
 
 pub fn open_window(cx: &mut App) {
-    cx.open_window(WindowOptions::default(), |window, cx| {
-        let look = device_behaviour().ok();
-        let appearance = look.map(|row| {
-            Theme::sync_system_appearance(window, cx, move |appearance| {
-                let mut theme = Theme::neutral(appearance, &row);
-                let (ground, ink, surface, plum, on_plum, muted, rule) = match appearance {
-                    Appearance::Light => (
-                        0xf4f2f8, 0x1a1426, 0xece8f4, 0x542f96, 0xffffff, 0x564d6b, 0xd4cddd,
-                    ),
-                    Appearance::Dark => (
-                        0x100c18, 0xf1eef6, 0x191326, 0x7a55d1, 0xfaf8fd, 0xb6aec6, 0x32293d,
-                    ),
-                };
-                let t = &mut theme.colors;
-                t.background = rgb(ground).into();
-                t.foreground = rgb(ink).into();
-                t.surface = rgb(surface).into();
-                t.surface_foreground = t.foreground;
-                t.primary = rgb(plum).into();
-                t.primary_foreground = rgb(on_plum).into();
-                t.primary_hover = t.primary;
-                t.primary_active = t.primary;
-                t.muted = t.surface;
-                t.muted_foreground = rgb(muted).into();
-                t.border = rgb(rule).into();
-                theme
-            })
-        });
-        let reader = cx.new(|cx| Reader::new(appearance, cx));
-        cx.new(|cx| Root::new(reader, window, cx))
+    gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        apply_theme(window, cx, account::AppearanceChoice::load());
+        cx.new(|cx| {
+            let appearance =
+                cx.observe_window_appearance(window, |this: &mut Reader, window, cx| {
+                    apply_theme(window, cx, this.appearance_choice);
+                    cx.notify();
+                });
+            #[cfg(target_os = "ios")]
+            ios_chrome::install(window, cx);
+            Reader::new(Some(appearance), cx)
+        })
     })
     .detach_and_log_err(cx);
+}
+
+fn apply_theme(window: &mut Window, cx: &mut App, choice: account::AppearanceChoice) {
+    use gpui_kit::component::ThemeMode;
+    match choice {
+        account::AppearanceChoice::System => Theme::sync_system_appearance(Some(window), cx),
+        account::AppearanceChoice::Light => Theme::change(ThemeMode::Light, Some(window), cx),
+        account::AppearanceChoice::Dark => Theme::change(ThemeMode::Dark, Some(window), cx),
+    }
+    let dark = Theme::global(cx).is_dark();
+    let (ground, ink, surface, plum, on_plum, muted, rule) = if dark {
+        (
+            0x100c18, 0xf1eef6, 0x191326, 0x7a55d1, 0xfaf8fd, 0xb6aec6, 0x32293d,
+        )
+    } else {
+        (
+            0xf4f2f8, 0x1a1426, 0xece8f4, 0x542f96, 0xffffff, 0x564d6b, 0xd4cddd,
+        )
+    };
+    Theme::update(cx, |theme| {
+        let colors = &mut theme.colors;
+        colors.background = rgb(ground).into();
+        colors.foreground = rgb(ink).into();
+        colors.primary = rgb(plum).into();
+        colors.primary_foreground = rgb(on_plum).into();
+        colors.muted = rgb(surface).into();
+        colors.muted_foreground = rgb(muted).into();
+        colors.border = rgb(rule).into();
+        colors.ring = colors.primary;
+    });
 }
 
 struct List<T> {
@@ -97,34 +168,10 @@ enum Cover {
 struct Detail {
     manga: Manga,
     chapters: List<Chapter>,
-}
-
-struct Reading {
-    chapter: Chapter,
-    start: usize,
-    prev: Option<usize>,
-    next: Option<usize>,
-    end: usize,
-    total: usize,
-    pages: Vec<(PageInfo, Option<Result<Art, Failure>>)>,
-    busy: bool,
-    error: Option<Failure>,
-}
-
-impl Reading {
-    fn new(chapter: Chapter) -> Self {
-        Self {
-            chapter,
-            start: 1,
-            prev: None,
-            next: None,
-            end: 0,
-            total: 0,
-            pages: Vec::new(),
-            busy: false,
-            error: None,
-        }
-    }
+    first: Option<Result<Option<Chapter>, Failure>>,
+    first_busy: bool,
+    resume: Option<Result<Option<crate::api::ContinueReading>, Failure>>,
+    resume_busy: bool,
 }
 
 #[derive(Clone)]
@@ -144,10 +191,17 @@ enum Screen {
     Groups(List<crate::api::PublicGroup>),
     GroupProfile(groups::Profile),
     GroupMembers(groups::Members),
+    CreatorCatalog(Box<CreatorCatalog>),
+    CreatorProfile(Box<CreatorProfile>),
     Discovery(Box<Discovery>),
     Tags(Tags),
     Detail(Box<Detail>),
     Reading(Reading),
+    Settings,
+    Login(account::Login),
+    Verify(account::Verify),
+    Library(crate::api::Library, List<crate::api::LibraryRow>),
+    Inbox(account::InboxView),
 }
 
 struct Entry {
@@ -162,11 +216,20 @@ struct Reader {
     gateway: Result<Gateway, Failure>,
     mark: Option<Art>,
     covers: HashMap<String, Cover>,
-    cover_queue: VecDeque<String>,
+    cover_queue: CoverQueue,
     cover_jobs: usize,
+    reading_image_jobs: usize,
     home: Home,
     menu_open: bool,
     _appearance: Option<Subscription>,
+    appearance_choice: account::AppearanceChoice,
+    account: Option<crate::api::Account>,
+    account_busy: bool,
+    preference_error: bool,
+    account_error: Option<Failure>,
+    follow_state: HashMap<String, Result<bool, Failure>>,
+    reader_mode: reading::Mode,
+    reading_progress: reading::Progress,
 }
 
 impl Reader {
@@ -179,13 +242,22 @@ impl Reader {
             }],
             id: 0,
             gateway: Gateway::new(ORIGIN),
-            mark: art::decode(include_bytes!("../assets/mark.avif"), true).ok(),
+            mark: art::decode(include_bytes!("../assets/mark.png"), true).ok(),
             covers: HashMap::new(),
-            cover_queue: VecDeque::new(),
+            cover_queue: CoverQueue::default(),
             cover_jobs: 0,
+            reading_image_jobs: 0,
             home: Home::default(),
             menu_open: false,
             _appearance: appearance,
+            appearance_choice: account::AppearanceChoice::load(),
+            account: None,
+            account_busy: false,
+            preference_error: false,
+            account_error: None,
+            follow_state: HashMap::new(),
+            reader_mode: reading::Mode::default(),
+            reading_progress: reading::Progress::default(),
         };
         view.load_home(cx);
         view.load_comments(cx);
@@ -206,8 +278,23 @@ impl Reader {
         cx.notify();
     }
     fn back(&mut self, cx: &mut Context<Self>) {
+        if self.dismiss_reader_settings(cx) {
+            return;
+        }
         if self.stack.len() > 1 {
-            self.stack.pop();
+            let was_reading = if let Some(Entry {
+                screen: Screen::Reading(view),
+                ..
+            }) = self.stack.pop()
+            {
+                view.release_art(cx);
+                true
+            } else {
+                false
+            };
+            if was_reading && !self.progress_sync_pending() {
+                self.load_detail_resume(cx);
+            }
             cx.notify();
         }
     }
@@ -304,20 +391,13 @@ impl Reader {
     ) {
         for url in urls {
             if self.covers.contains_key(url) {
-                if priority
-                    && let Some(index) = self.cover_queue.iter().position(|queued| queued == url)
-                {
-                    self.cover_queue.remove(index);
-                    self.cover_queue.push_front(url.to_owned());
+                if priority {
+                    self.cover_queue.promote(url);
                 }
                 continue;
             }
             self.covers.insert(url.to_owned(), Cover::Pending);
-            if priority {
-                self.cover_queue.push_front(url.to_owned());
-            } else {
-                self.cover_queue.push_back(url.to_owned());
-            }
+            self.cover_queue.push(url.to_owned(), priority);
         }
         self.pump_covers(cx);
     }
@@ -326,10 +406,7 @@ impl Reader {
         let Ok(gateway) = self.gateway.clone() else {
             return;
         };
-        while self.cover_jobs < 3 {
-            let Some(url) = self.cover_queue.pop_front() else {
-                break;
-            };
+        while let Some(url) = self.cover_queue.next(self.cover_jobs) {
             self.cover_jobs += 1;
             let gateway = gateway.clone();
             let source = url.clone();
@@ -356,16 +433,80 @@ impl Reader {
         self.push(
             Screen::Detail(Box::new(Detail {
                 manga,
-                chapters: List {
-                    rows: Vec::new(),
-                    next: None,
-                    busy: false,
-                    error: None,
-                },
+                chapters: List::default(),
+                first: None,
+                first_busy: false,
+                resume: None,
+                resume_busy: false,
             })),
             cx,
         );
         self.load_chapters(0, cx);
+        self.load_first_chapter(cx);
+        if self.account.is_some() {
+            self.refresh_follow(cx);
+            self.load_detail_resume(cx);
+        }
+    }
+
+    fn load_first_chapter(&mut self, cx: &mut Context<Self>) {
+        let id = self.top().id;
+        let Some(Screen::Detail(view)) = self.find(id) else {
+            return;
+        };
+        if view.first_busy {
+            return;
+        }
+        view.first_busy = true;
+        let key = view.manga.key().to_owned();
+        let gateway = self.gateway.clone();
+        let task = cx.background_spawn(async move { gateway?.first_chapter(&key) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(Screen::Detail(view)) = this.find(id) {
+                    view.first_busy = false;
+                    view.first = Some(result);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn load_detail_resume(&mut self, cx: &mut Context<Self>) {
+        if self.account_busy
+            || !self
+                .account
+                .as_ref()
+                .is_some_and(|a| !a.must_change_password)
+        {
+            return;
+        }
+        let id = self.top().id;
+        let Some(Screen::Detail(view)) = self.find(id) else {
+            return;
+        };
+        if view.resume_busy {
+            return;
+        }
+        view.resume_busy = true;
+        let manga = view.manga.id.clone();
+        let gateway = self.gateway.clone();
+        let task = cx.background_spawn(async move { gateway?.continue_reading(&manga) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(Screen::Detail(view)) = this.find(id) {
+                    view.resume_busy = false;
+                    view.resume = Some(result);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn load_chapters(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -415,101 +556,6 @@ impl Reader {
         cx.notify();
     }
 
-    fn load_pages(&mut self, start: usize, cx: &mut Context<Self>) {
-        let id = self.top().id;
-        let old_offset = self.top().scroll.clone();
-        let Some(Screen::Reading(reading)) = self.find(id) else {
-            return;
-        };
-        if reading.busy {
-            return;
-        }
-        if reading.start != start {
-            old_offset.set_offset(point(px(0.), px(0.)));
-        }
-        reading.start = start;
-        reading.pages.clear();
-        reading.busy = true;
-        reading.error = None;
-        let chapter = reading.chapter.id.clone();
-        let gateway = self.gateway.clone();
-        let request = gateway.clone();
-        let task = cx.background_spawn(async move { request?.pages(&chapter, start) });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let sources = this
-                .update(cx, |this, cx| {
-                    let Some(Screen::Reading(view)) = this.find(id) else {
-                        return None;
-                    };
-                    let sources = match result {
-                        Ok(batch) => {
-                            view.start = batch.chunk.chunk_start_page;
-                            view.end = batch.chunk.chunk_end_page;
-                            view.total = batch.total_real_pages;
-                            view.prev = batch
-                                .chunk
-                                .previous_chunk_start_page
-                                .filter(|p| *p < view.start);
-                            view.next = batch
-                                .chunk
-                                .next_chunk_start_page
-                                .filter(|p| *p > view.start);
-                            let sources = batch.pages.clone();
-                            view.pages = batch.pages.into_iter().map(|page| (page, None)).collect();
-                            Some(sources)
-                        }
-                        Err(error) => {
-                            view.error = Some(error);
-                            view.busy = false;
-                            None
-                        }
-                    };
-                    cx.notify();
-                    sources
-                })
-                .ok()
-                .flatten();
-            let (Some(sources), Ok(gateway)) = (sources, gateway) else {
-                return;
-            };
-            for (i, page) in sources.into_iter().enumerate() {
-                let gateway = gateway.clone();
-                let result = cx
-                    .background_executor()
-                    .spawn(async move {
-                        gateway
-                            .image(&page.image_url, matches!(page.kind, PageKind::Image))
-                            .and_then(|bytes| art::decode(&bytes, false))
-                    })
-                    .await;
-                let mounted = this
-                    .update(cx, |this, cx| {
-                        let Some(Screen::Reading(view)) = this.find(id) else {
-                            return false;
-                        };
-                        if let Some((_, slot)) = view.pages.get_mut(i) {
-                            *slot = Some(result);
-                        }
-                        cx.notify();
-                        true
-                    })
-                    .unwrap_or(false);
-                if !mounted {
-                    return;
-                }
-            }
-            let _ = this.update(cx, |this, cx| {
-                if let Some(Screen::Reading(view)) = this.find(id) {
-                    view.busy = false;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
     fn cover(&self, manga: &Manga, height: Pixels, cx: &App) -> impl IntoElement {
         self.cover_source(manga.cover_url.as_deref(), height, cx)
     }
@@ -522,7 +568,7 @@ impl Reader {
             .h(height)
             .overflow_hidden()
             .rounded_lg()
-            .bg(colors.surface)
+            .bg(colors.muted)
             .flex()
             .items_center()
             .justify_center()
@@ -534,7 +580,7 @@ impl Reader {
                 Some(Cover::Pending) => div().into_any_element(),
                 _ => icon("book-open")
                     .size(px(22.))
-                    .color(colors.muted_foreground)
+                    .text_color(colors.muted_foreground)
                     .into_any_element(),
             })
     }
@@ -548,7 +594,6 @@ impl Reader {
     ) -> Button {
         Button::new(id)
             .label(label)
-            .variant(ButtonVariant::Outline)
             .on_click(cx.listener(move |this, _, window, cx| click(this, window, cx)))
     }
 
@@ -559,7 +604,7 @@ impl Reader {
             .gap_2()
             .py_5()
             .child(Heading::h3(title))
-            .child(Text::muted(copy))
+            .child(CopyText::muted(copy))
     }
 
     fn catalog_view(
@@ -607,16 +652,16 @@ impl Reader {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(Text::body(row.title.clone()))
+                            .child(CopyText::body(row.title.clone()))
                             .when_some(row.chapters_count, |d, count| {
-                                d.child(Text::caption(format!("{count} chương")))
+                                d.child(CopyText::caption(format!("{count} chương")))
                             }),
                     ),
             );
         }
         if list.busy && list.rows.is_empty() {
             grid = grid
-                .children((0..cols * 2).map(|_| div().h(cover_h).bg(colors.surface).rounded_lg()));
+                .children((0..cols * 2).map(|_| div().h(cover_h).bg(colors.muted).rounded_lg()));
         }
         let mut body = div().flex().flex_col().gap_4().child(grid);
         if let Some(error) = list.error {
@@ -630,7 +675,7 @@ impl Reader {
                     cx,
                 ));
         } else if list.busy {
-            body = body.child(Text::muted("Đang tải truyện…"));
+            body = body.child(CopyText::muted("Đang tải truyện…"));
         } else if list.rows.is_empty() {
             body = body.child(if is_search {
                 self.status(
@@ -661,6 +706,96 @@ impl Reader {
         body.into_any_element()
     }
 
+    fn detail_actions(&self, view: &Detail, cx: &Context<Self>) -> impl IntoElement {
+        let manga = view.manga.id.clone();
+        let latest = view.chapters.rows.first().cloned();
+        let first = match &view.first {
+            Some(Ok(chapter)) => chapter.clone(),
+            _ if view.chapters.next.is_none() && !view.chapters.busy => {
+                view.chapters.rows.last().cloned()
+            }
+            _ => None,
+        };
+        let mut row = div().flex().flex_wrap().items_center().gap_2();
+        if let Some(chapter) = latest {
+            let manga = manga.clone();
+            row = row.child(
+                self.action(
+                    "detail-latest",
+                    "Đọc mới nhất",
+                    move |this, _, cx| {
+                        this.open_reader(chapter.clone(), manga.clone(), 1, cx);
+                    },
+                    cx,
+                )
+                .with_size(px(48.))
+                .primary(),
+            );
+        }
+        if let Some(chapter) = first {
+            let manga = manga.clone();
+            row = row.child(
+                self.action(
+                    "detail-first",
+                    "Đọc từ đầu",
+                    move |this, _, cx| {
+                        this.open_reader(chapter.clone(), manga.clone(), 1, cx);
+                    },
+                    cx,
+                )
+                .with_size(px(48.))
+                .outline(),
+            );
+        } else if matches!(view.first, Some(Err(_))) && !view.first_busy {
+            row = row.child(
+                self.action(
+                    "detail-first-retry",
+                    "Thử tải chương đầu",
+                    |this, _, cx| this.load_first_chapter(cx),
+                    cx,
+                )
+                .with_size(px(48.))
+                .outline(),
+            );
+        }
+        let mut bar = div()
+            .w_full()
+            .max_w(px(1024.))
+            .mx_auto()
+            .px_2()
+            .py_2()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .border_t_1()
+            .border_color(cx.theme().colors.border);
+        if let Some(Ok(Some(resume))) = &view.resume {
+            let chapter = resume.chapter();
+            let page = resume.last_page.max(1);
+            bar = bar.child(
+                Button::new("detail-resume")
+                    .label(format!("Đọc tiếp · {} · Trang {page}", chapter.label()))
+                    .with_size(px(48.))
+                    .primary()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_reader(chapter.clone(), manga.clone(), page, cx);
+                    })),
+            );
+        } else if matches!(view.resume, Some(Err(_))) && !view.resume_busy {
+            bar = bar.child(
+                self.action(
+                    "detail-resume-retry",
+                    "Thử tải lịch sử đọc",
+                    |this, _, cx| this.load_detail_resume(cx),
+                    cx,
+                )
+                .with_size(px(48.))
+                .ghost(),
+            );
+        }
+        bar.child(row.child(self.follow_button(view.manga.key(), cx)))
+    }
+
     fn detail_view(&self, view: &Detail, cx: &Context<Self>) -> AnyElement {
         let manga = &view.manga;
         let colors = &cx.theme().colors;
@@ -672,10 +807,10 @@ impl Reader {
             .min_w_0()
             .child(Heading::h1(manga.title.clone()));
         if let Some(name) = manga.author_name.as_ref().or(manga.author.as_ref()) {
-            heading = heading.child(Text::muted(name.clone()));
+            heading = heading.child(CopyText::muted(name.clone()));
         }
         if let Some(count) = manga.chapters_count {
-            heading = heading.child(Text::caption(format!("{count} chương")));
+            heading = heading.child(CopyText::caption(format!("{count} chương")));
         }
         let mut content = div().flex().flex_col().gap_5().child(
             div()
@@ -691,11 +826,12 @@ impl Reader {
                 .child(heading),
         );
         if let Some(summary) = manga.summary() {
-            content = content.child(div().max_w(px(640.)).child(Text::body(summary)));
+            content = content.child(div().max_w(px(640.)).child(CopyText::body(summary)));
         }
         content = content.child(Heading::h2("Danh sách chương"));
         for chapter in &view.chapters.rows {
             let select = chapter.clone();
+            let manga_id = manga.id.clone();
             let label = chapter.label();
             let title = chapter.title.clone().filter(|t| !t.trim().is_empty());
             let group = (!chapter.groups.is_empty()).then(|| {
@@ -733,8 +869,7 @@ impl Reader {
                     .active(|s| s.opacity(0.8))
                     .focus_visible(|s| s.border_1().border_color(colors.primary))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.push(Screen::Reading(Reading::new(select.clone())), cx);
-                        this.load_pages(1, cx);
+                        this.open_reader(select.clone(), manga_id.clone(), 1, cx);
                     }))
                     .child(
                         div()
@@ -744,18 +879,18 @@ impl Reader {
                             .flex_col()
                             .gap_1()
                             .child(Heading::h3(label))
-                            .when_some(title, |d, t| d.child(Text::body(t)))
-                            .child(Text::caption(meta)),
+                            .when_some(title, |d, t| d.child(CopyText::body(t)))
+                            .child(CopyText::caption(meta)),
                     )
                     .child(
                         icon("chevron-right")
                             .size(px(18.))
-                            .color(colors.muted_foreground),
+                            .text_color(colors.muted_foreground),
                     ),
             );
         }
         if view.chapters.busy {
-            content = content.child(Text::muted("Đang tải chương…"));
+            content = content.child(CopyText::muted("Đang tải chương…"));
         }
         if let Some(error) = view.chapters.error {
             let offset = view.chapters.next.unwrap_or(0);
@@ -775,133 +910,9 @@ impl Reader {
                 cx,
             ));
         } else if !view.chapters.busy && view.chapters.rows.is_empty() {
-            content = content.child(Text::muted("Truyện này chưa có chương để đọc."));
+            content = content.child(CopyText::muted("Truyện này chưa có chương để đọc."));
         }
         content.into_any_element()
-    }
-
-    fn reading_view(&self, view: &Reading, width: f32, cx: &Context<Self>) -> AnyElement {
-        let start = view.start;
-        let mut content = div().flex().flex_col().items_center();
-        if let Some(error) = view.error {
-            let retry = !matches!(
-                error,
-                Failure::Restricted | Failure::SignIn | Failure::Verification | Failure::Missing
-            );
-            return content
-                .gap_4()
-                .px_4()
-                .items_start()
-                .child(self.status("Không mở được chương", error.text()))
-                .when(retry, |d| {
-                    d.child(self.action(
-                        "retry-pages",
-                        "Thử lại",
-                        move |this, _, cx| this.load_pages(start, cx),
-                        cx,
-                    ))
-                })
-                .when(
-                    matches!(error, Failure::SignIn | Failure::Verification),
-                    |d| {
-                        d.child(
-                            Button::new("open-site")
-                                .label("Mở Hiên Truyện")
-                                .on_click(|_, _, cx| cx.open_url(DEFAULT_GATEWAY)),
-                        )
-                    },
-                )
-                .into_any_element();
-        }
-        if view.total > 0 {
-            content = content.child(div().p_3().child(Text::caption(format!(
-                "Trang {}–{} / {}",
-                start, view.end, view.total
-            ))));
-        }
-        for (i, (page, art)) in view.pages.iter().enumerate() {
-            let label = page.label();
-            content = content.child(match art {
-                Some(Ok(art)) => {
-                    let size = art.size(0);
-                    let height = width * i32::from(size.height) as f32
-                        / (i32::from(size.width).max(1) as f32);
-                    div()
-                        .id(("page-art", i))
-                        .role(Role::Image)
-                        .aria_label(label)
-                        .w_full()
-                        .h(px(height))
-                        .child(img(art.clone()).size_full().object_fit(ObjectFit::Contain))
-                        .into_any_element()
-                }
-                Some(Err(_)) => div()
-                    .p_4()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(Text::body(format!("Không tải được ảnh · {label}")))
-                    .child(
-                        Button::new(("again", i))
-                            .label("Tải lại ảnh")
-                            .disabled(view.busy)
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| this.load_pages(start, cx)),
-                            ),
-                    )
-                    .into_any_element(),
-                None => div()
-                    .w_full()
-                    .min_h(px(180.))
-                    .p_4()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(cx.theme().colors.surface)
-                    .child(Text::muted(format!("Đang tải · {label}")))
-                    .into_any_element(),
-            });
-        }
-        if view.pages.is_empty() {
-            content = content.child(div().p_4().child(Text::muted(if view.busy {
-                "Đang mở chương…"
-            } else {
-                "Chưa có trang trong phần này."
-            })));
-        }
-        let mut nav = div()
-            .w_full()
-            .p_4()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap_2();
-        if let Some(prev) = view.prev {
-            nav = nav.child(
-                Button::new("previous-pages")
-                    .label("Trang trước")
-                    .disabled(view.busy)
-                    .on_click(cx.listener(move |this, _, _, cx| this.load_pages(prev, cx))),
-            );
-        }
-        if let Some(next) = view.next {
-            nav = nav.child(
-                Button::new("next-pages")
-                    .label("Trang tiếp")
-                    .variant(ButtonVariant::Primary)
-                    .disabled(view.busy)
-                    .on_click(cx.listener(move |this, _, _, cx| this.load_pages(next, cx))),
-            );
-        } else if !view.busy && !view.pages.is_empty() {
-            nav = nav.child(self.action(
-                "finish",
-                "Về danh sách chương",
-                |this, _, cx| this.back(cx),
-                cx,
-            ));
-        }
-        content.child(nav).into_any_element()
     }
 }
 
@@ -918,20 +929,51 @@ impl Render for Reader {
             (viewport - 32.).clamp(1., 1024.)
         };
         let home = matches!(screen, Screen::Home);
-        window.set_framework_handles_back(nested || self.menu_open);
-        let mut bar = AppBar::new("navigation");
-        if nested {
+        #[cfg(target_os = "ios")]
+        let native = ios_chrome::update(
+            window,
+            nested,
+            self.menu_open,
+            cx.theme().is_dark() || (home && self.home_has_spotlight()),
+        );
+        #[cfg(not(target_os = "ios"))]
+        let native = false;
+        let mut bar = AppBar::new();
+        if nested && native {
+            bar = bar.leading(div().w(px(48.)));
+        } else if nested {
             bar = bar.leading(
                 Button::new("back")
-                    .variant(ButtonVariant::Ghost)
+                    .with_size(px(48.))
+                    .ghost()
                     .icon(icon("chevron-left"))
                     .accessibility_label("Quay lại")
                     .on_click(cx.listener(|this, _, _, cx| this.back(cx))),
             );
         }
         let body = match screen {
+            Screen::Settings => {
+                bar = bar.title("Cài đặt");
+                self.settings_view(cx).into_any_element()
+            }
+            Screen::Verify(view) => {
+                bar = bar.title("Xác minh");
+                self.verify_view(view, cx).into_any_element()
+            }
+            Screen::Login(view) => {
+                bar = bar.title("Đăng nhập");
+                self.login_view(view, cx).into_any_element()
+            }
+            Screen::Library(kind, list) => {
+                bar = bar.title(kind.title());
+                self.library_view(*kind, list, cx).into_any_element()
+            }
+            Screen::Inbox(view) => {
+                bar = bar.title("Thông báo");
+                self.inbox_view(view, cx).into_any_element()
+            }
             Screen::Home => {
-                bar = self.home_bar(bar, cx);
+                bar = self.home_bar(bar, native, cx);
                 self.home_view(width, viewport, cx)
             }
             Screen::Browse { title, list, .. } => {
@@ -964,12 +1006,22 @@ impl Render for Reader {
                 bar = bar.title("Thành viên");
                 self.group_members_view(view, cx).into_any_element()
             }
+            Screen::CreatorCatalog(view) => {
+                bar = bar.title("Danh mục");
+                self.creator_catalog_view(view, cx).into_any_element()
+            }
+            Screen::CreatorProfile(view) => {
+                bar = bar.title("Hồ sơ");
+                self.creator_profile_view(view, width, cx)
+            }
             Screen::Detail(detail) => {
                 bar = bar.title("Thông tin truyện");
                 self.detail_view(detail, cx)
             }
             Screen::Reading(view) => {
-                bar = bar.title(view.chapter.label());
+                bar = bar
+                    .title(view.chapter.label())
+                    .action(self.reader_settings_button(view, cx));
                 self.reading_view(view, width, cx)
             }
         };
@@ -990,16 +1042,41 @@ impl Render for Reader {
                 }
             }))
             .child(
-                Scaffold::new(("screen", self.top().id))
-                    .app_bar(bar)
-                    .body_margin(px(if reading || home { 0. } else { 16. }))
-                    .track_scroll(&self.top().scroll)
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .bg(cx.theme().background)
+                    .text_color(cx.theme().foreground)
+                    .pt(window.insets().effective().top)
+                    .pb(window.insets().effective().bottom)
+                    .pl(insets.left)
+                    .pr(insets.right)
+                    .child(bar.render(cx))
                     .child(
                         div()
-                            .w_full()
-                            .max_w(px(if home { viewport.max(1.) } else { width }))
-                            .mx_auto()
-                            .child(body),
+                            .id(("screen", self.top().id))
+                            .flex_1()
+                            .min_h_0()
+                            .when(!reading, |d| {
+                                d.overflow_y_scroll().track_scroll(&self.top().scroll)
+                            })
+                            .px(px(if reading || home { 0. } else { 16. }))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .when(reading, |d| d.h_full().min_h_0())
+                                    .max_w(px(if home { viewport.max(1.) } else { width }))
+                                    .mx_auto()
+                                    .child(body),
+                            ),
+                    )
+                    .when_some(
+                        match screen {
+                            Screen::Detail(view) => Some(view),
+                            _ => None,
+                        },
+                        |d, view| d.child(self.detail_actions(view, cx)),
                     ),
             )
     }
